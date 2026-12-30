@@ -1,0 +1,1814 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>纯 NPU 架构从“计算 Die 中心”到“无缓存内存中心”：Home Agent (HA) 微架构重构指南</title>
+<meta name="description" content="专论纯多计算 Die NPU 芯片在“内存中心侧零数据缓存（0 MB Cache）、所有 L1/UB 与扇区化 L2 Cache 全部驻留于 NPU 计算 Die”严格边界下，从以计算 Die 为中心（C-HA）转向以内存为中心（无缓存 M-HA）的架构差异与七大微架构设计：海岸线二分带宽释放、128KB R-Dir + 18MB 512B/128B 扇区纯目录、跨 Die L2-to-L2 DCT 直传免落盘、L2 Hint (NCA) 与 CMO 定向卸载、请求侧 ROB 切通流水线、无缓存在途 MSHR 归约 ALU 以及 SWB 预锁信用防死锁设计。">
+<style>
+:root, [data-theme="light"] {
+  --paper: #FAF8F3;
+  --paper-alt: #F1EDE2;
+  --card: #FFFFFF;
+  --card-sub: #F6F4EC;
+  --ink: #17212B;
+  --ink-sec: #2C3A47;
+  --mut: #475569;
+  --line: #D8D2C5;
+  --line-strong: #B4AC9B;
+
+  --acc1: #0D6E6E;       /* 青黛：无缓存内存中心底座 / 纯控制面 M-HA */
+  --acc1-dk: #084C4C;
+  --acc1-bg: #E8F5F4;
+  --acc1-bd: #9CD0CD;
+
+  --acc2: #C84B28;       /* 朱砂：计算中心瓶颈 / 死锁红线告警 */
+  --acc2-bg: #FDF0EC;
+  --acc2-bd: #EAB5A5;
+
+  --acc3: #B07D12;       /* 琥珀金：贯穿算例 ◆ / 定量账本 */
+  --acc3-bg: #FCF7E8;
+  --acc3-bd: #E5CF95;
+
+  --acc4: #244D8A;       /* 靛蓝：NPU 计算 Die (AIC/AIV/MTE) */
+  --acc4-bg: #ECF2FC;
+  --acc4-bd: #ACC3EA;
+
+  --acc5: #6A359C;       /* 紫檀：计算侧扇区化 L2 Cache (512B / 4×128B) */
+  --acc5-bg: #F4EEFB;
+  --acc5-bd: #C7B0E8;
+
+  --ok: #1E7A3B;
+  --ok-bg: #E6F5EA;
+  --ok-bd: #A9DAB7;
+
+  --code-bg: #101B24;
+  --code-fg: #DCE7EE;
+
+  --svg-bg: #FCFBF8;
+  --svg-panel: #F3EFE5;
+  --svg-panel-hi: #E6F4F3;
+  --svg-box: #FFFFFF;
+  --svg-stroke: #94A3B8;
+  --svg-stroke-hi: #0D6E6E;
+  --svg-ink: #17212B;
+  --svg-mut: #475569;
+  --shadow: 0 2px 10px rgba(23, 33, 43, 0.05);
+}
+
+[data-theme="dark"] {
+  --paper: #0C1219;
+  --paper-alt: #121B26;
+  --card: #15202D;
+  --card-sub: #101823;
+  --ink: #E7EEF6;
+  --ink-sec: #CBD5E1;
+  --mut: #94A3B8;
+  --line: #263547;
+  --line-strong: #3D526B;
+
+  --acc1: #38B2AC;
+  --acc1-dk: #6EE7E0;
+  --acc1-bg: #112A2C;
+  --acc1-bd: #245E60;
+
+  --acc2: #F57E5D;
+  --acc2-bg: #2B1917;
+  --acc2-bd: #6E3326;
+
+  --acc3: #F0BE49;
+  --acc3-bg: #272112;
+  --acc3-bd: #6B531B;
+
+  --acc4: #76A9FA;
+  --acc4-bg: #152238;
+  --acc4-bd: #2E4D80;
+
+  --acc5: #C09BF8;
+  --acc5-bg: #211934;
+  --acc5-bd: #523B82;
+
+  --ok: #57D17C;
+  --ok-bg: #12291D;
+  --ok-bd: #255C3A;
+
+  --code-bg: #080E14;
+  --code-fg: #DCE7EE;
+
+  --svg-bg: #111923;
+  --svg-panel: #182331;
+  --svg-panel-hi: #122B2E;
+  --svg-box: #1B2838;
+  --svg-stroke: #475569;
+  --svg-stroke-hi: #38B2AC;
+  --svg-ink: #E7EEF6;
+  --svg-mut: #94A3B8;
+  --shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 20px; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  font-size: 15.8px;
+  line-height: 1.76;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.wrap {
+  display: grid;
+  grid-template-columns: 244px minmax(0, 1fr);
+  max-width: 1320px;
+  margin: 0 auto;
+  gap: 32px;
+  padding: 0 22px;
+}
+
+@media (max-width: 980px) {
+  .wrap { grid-template-columns: 1fr; padding: 0 16px; }
+  nav { position: static !important; height: auto !important; border-right: none !important; border-bottom: 1px solid var(--line); padding-bottom: 16px !important; }
+}
+
+nav {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  height: 100vh;
+  overflow-y: auto;
+  padding: 26px 12px 42px 0;
+  font-size: 12.6px;
+  border-right: 1px solid var(--line);
+}
+
+.nav-title {
+  display: block;
+  font: 700 11px/1.4 "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, ui-monospace, monospace;
+  letter-spacing: 0.14em;
+  color: var(--acc1);
+  margin-bottom: 4px;
+}
+
+.nav-sub {
+  font-size: 11.5px;
+  color: var(--mut);
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+  line-height: 1.45;
+}
+
+.theme-btn {
+  width: 100%;
+  font: 600 11.8px/1.3 "SFMono-Regular", Menlo, ui-monospace, monospace;
+  background: var(--card);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  padding: 7px 10px;
+  cursor: pointer;
+  margin-bottom: 12px;
+  text-align: left;
+  transition: border-color 0.15s, background 0.15s;
+}
+.theme-btn:hover { border-color: var(--acc1); background: var(--acc1-bg); }
+
+nav a {
+  display: block;
+  color: var(--mut);
+  text-decoration: none;
+  padding: 4.5px 8px;
+  border-left: 2px solid transparent;
+  border-radius: 0 5px 5px 0;
+  line-height: 1.42;
+  margin: 1px 0;
+}
+nav a:hover, nav a.active {
+  color: var(--acc2);
+  border-left-color: var(--acc2);
+  background: var(--card);
+}
+
+main { padding: 34px 0 110px; min-width: 0; }
+
+.kicker {
+  font: 700 11.5px/1.4 "SFMono-Regular", Menlo, ui-monospace, monospace;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--acc1);
+  margin-bottom: 6px;
+}
+
+h1 {
+  font-family: "Songti SC", "STSong", "Noto Serif CJK SC", Georgia, serif;
+  font-weight: 800;
+  font-size: clamp(26px, 2.85vw, 36px);
+  line-height: 1.22;
+  margin: 6px 0 10px;
+  letter-spacing: -0.015em;
+}
+
+.sub {
+  color: var(--mut);
+  font-size: 16.3px;
+  line-height: 1.68;
+  max-width: 85ch;
+  margin: 8px 0 14px;
+}
+
+.hero-bar {
+  height: 5px;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--acc1) 0 55%, var(--acc5) 55% 78%, var(--acc2) 78% 100%);
+  margin: 18px 0 16px;
+}
+
+.scope-banner {
+  background: var(--acc1-bg);
+  border: 1.5px solid var(--acc1-bd);
+  border-left: 5px solid var(--acc1);
+  border-radius: 10px;
+  padding: 13px 18px;
+  margin: 14px 0 20px;
+  font-size: 14.5px;
+  line-height: 1.68;
+}
+
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  gap: 12px;
+  margin: 18px 0 24px;
+}
+.stat-box {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-top: 3px solid var(--acc1);
+  border-radius: 9px;
+  padding: 12px 14px;
+  box-shadow: var(--shadow);
+}
+.stat-box.warn { border-top-color: var(--acc2); }
+.stat-box.gold { border-top-color: var(--acc3); }
+.stat-box.purp { border-top-color: var(--acc5); }
+.stat-box .num {
+  font: 700 20.5px/1.2 "SFMono-Regular", Menlo, ui-monospace, monospace;
+  color: var(--ink);
+}
+.stat-box .lbl { font-size: 12.2px; color: var(--mut); margin-top: 4px; line-height: 1.4; }
+
+h2 {
+  font-family: "Songti SC", "STSong", "Noto Serif CJK SC", Georgia, serif;
+  font-weight: 800;
+  font-size: 25.5px;
+  line-height: 1.28;
+  margin: 64px 0 6px;
+  padding-top: 16px;
+  border-top: 3px solid var(--ink);
+}
+h2 .no {
+  color: var(--acc2);
+  font-family: "SFMono-Regular", Menlo, ui-monospace, monospace;
+  font-size: 18px;
+  margin-right: 10px;
+}
+
+h3 {
+  font-weight: 700;
+  font-size: 18.4px;
+  line-height: 1.4;
+  margin: 32px 0 8px;
+  color: var(--acc1-dk);
+}
+
+h4 {
+  font-weight: 700;
+  font-size: 15.6px;
+  margin: 20px 0 6px;
+  color: var(--ink-sec);
+}
+
+p { margin: 11px 0; max-width: 84ch; }
+ul, ol { max-width: 82ch; padding-left: 22px; margin: 10px 0; }
+li { margin: 5px 0; }
+
+.mapline {
+  font: 500 12.4px/1.5 "SFMono-Regular", Menlo, ui-monospace, monospace;
+  color: var(--mut);
+  margin: -2px 0 14px;
+}
+.mapline b { color: var(--acc1); }
+
+code {
+  font: 13.1px/1.4 "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, ui-monospace, monospace;
+  background: var(--paper-alt);
+  color: var(--ink);
+  padding: 1.5px 5.5px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+}
+
+pre {
+  background: var(--code-bg);
+  color: var(--code-fg);
+  font: 12.6px/1.62 "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, ui-monospace, monospace;
+  padding: 15px 18px;
+  border-radius: 10px;
+  overflow-x: auto;
+  margin: 16px 0;
+  border: 1px solid var(--line-strong);
+}
+pre code { background: none; border: none; color: inherit; padding: 0; font-size: inherit; }
+pre .kw { color: #FFC24B; font-weight: 600; }
+pre .cm { color: #7F95A8; }
+pre .ty { color: #7FD1C9; }
+pre .hi { color: #FF9D7A; font-weight: 600; }
+
+.formula {
+  font: 600 13.8px/1.8 "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, ui-monospace, monospace;
+  background: var(--card-sub);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+  border-left: 4px solid var(--acc1);
+  border-radius: 8px;
+  padding: 12px 16px;
+  margin: 14px 0;
+  overflow-x: auto;
+  white-space: pre-wrap;
+}
+
+.badge {
+  display: inline-block;
+  font: 600 10.2px/1.35 "SFMono-Regular", Menlo, ui-monospace, monospace;
+  letter-spacing: 0.05em;
+  padding: 2px 7px;
+  border-radius: 16px;
+  vertical-align: 1px;
+  margin-left: 5px;
+  white-space: nowrap;
+}
+.src { background: var(--ok-bg); color: var(--ok); border: 1px solid var(--ok-bd); }
+.paper { background: var(--acc4-bg); color: var(--acc4); border: 1px solid var(--acc4-bd); }
+.schem { background: var(--acc3-bg); color: var(--acc3); border: 1px solid var(--acc3-bd); }
+.warnb { background: var(--acc2-bg); color: var(--acc2); border: 1px solid var(--acc2-bd); }
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: 17px 21px;
+  margin: 18px 0;
+  box-shadow: var(--shadow);
+}
+.ex {
+  border-left: 4px solid var(--acc3);
+  background: var(--acc3-bg);
+}
+.ex .t {
+  display: block;
+  font: 700 12px/1.4 "SFMono-Regular", Menlo, ui-monospace, monospace;
+  color: var(--acc3);
+  letter-spacing: 0.08em;
+  margin-bottom: 6px;
+}
+
+.callout {
+  border-left: 4px solid var(--acc1);
+  background: var(--acc1-bg);
+  border-radius: 0 10px 10px 0;
+  padding: 13px 18px;
+  margin: 16px 0;
+  max-width: 84ch;
+}
+.callout.warn {
+  border-left-color: var(--acc2);
+  background: var(--acc2-bg);
+}
+.callout.check {
+  border-left-color: var(--acc4);
+  background: var(--acc4-bg);
+}
+.callout b:first-child { color: var(--ink); }
+
+.two-col {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+  gap: 16px;
+  margin: 16px 0;
+}
+
+.table-wrap {
+  overflow-x: auto;
+  margin: 16px 0;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--card);
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.4px;
+  line-height: 1.6;
+}
+th {
+  background: var(--paper-alt);
+  color: var(--ink);
+  font: 700 11.8px/1.4 "SFMono-Regular", Menlo, ui-monospace, monospace;
+  padding: 9px 12px;
+  text-align: left;
+  border-bottom: 2px solid var(--line-strong);
+}
+td {
+  border-top: 1px solid var(--line);
+  padding: 8px 12px;
+  vertical-align: top;
+}
+td.num { text-align: right; font-variant-numeric: tabular-nums; font-family: "SFMono-Regular", Menlo, ui-monospace, monospace; }
+
+.fig {
+  margin: 22px 0;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: 16px;
+  box-shadow: var(--shadow);
+}
+.fig svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  background: var(--svg-bg);
+  border-radius: 8px;
+  border: 1px solid var(--line);
+}
+.fig figcaption {
+  font-size: 12.8px;
+  color: var(--mut);
+  margin-top: 10px;
+  line-height: 1.6;
+  text-align: left;
+}
+
+.btn {
+  font: 600 12.2px/1.3 "SFMono-Regular", Menlo, ui-monospace, monospace;
+  background: var(--acc1);
+  color: #FFFFFF;
+  border: none;
+  border-radius: 7px;
+  padding: 8px 15px;
+  cursor: pointer;
+  margin: 0 6px 6px 0;
+  transition: opacity 0.15s;
+}
+.btn:hover { opacity: 0.9; }
+.btn.alt { background: #64748B; }
+.btn.tab {
+  background: var(--paper-alt);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+}
+.btn.tab.active {
+  background: var(--acc1);
+  color: #FFFFFF;
+  border-color: var(--acc1);
+}
+
+.stepbox {
+  font: 13px/1.65 "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, ui-monospace, monospace;
+  background: var(--card-sub);
+  color: var(--ink);
+  border: 1px dashed var(--acc1);
+  border-radius: 9px;
+  padding: 12px 15px;
+  margin-top: 10px;
+  min-height: 66px;
+  white-space: pre-wrap;
+}
+
+.step-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+  margin-top: 12px;
+}
+@media (max-width: 720px) { .step-grid { grid-template-columns: repeat(2, 1fr); } }
+.state-cell {
+  background: var(--card-sub);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 9px 11px;
+  font: 12.2px/1.5 "SFMono-Regular", Menlo, ui-monospace, monospace;
+}
+.state-cell b { display: block; color: var(--acc1); margin-bottom: 3px; font-size: 11.2px; }
+.state-cell.hot { border-color: var(--acc2); background: var(--acc2-bg); }
+.state-cell.ok { border-color: var(--ok); background: var(--ok-bg); }
+
+.legend { font-size: 12.4px; color: var(--mut); margin: 10px 0 18px; }
+.bib { font-size: 13.5px; line-height: 1.78; max-width: 88ch; }
+.bib li { margin-bottom: 7px; }
+footer {
+  margin-top: 84px;
+  border-top: 3px solid var(--ink);
+  padding-top: 16px;
+  font-size: 12.6px;
+  color: var(--mut);
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+<nav aria-label="章节导航">
+  <span class="nav-title">PURE NPU · CACHELESS M-HA</span>
+  <div class="nav-sub">纯 NPU 芯片从计算中心到无缓存内存中心的 HA 设计差异</div>
+  <button class="theme-btn" id="themeBtn" onclick="toggleTheme()">◐ 切换浅色 / 深色主题</button>
+  <a href="#s0">0 · 架构全景图与边界定义</a>
+  <a href="#s1">1 · 纯 NPU 贯穿基准算例 ◆</a>
+  <a href="#s2">2 · 计算 Die 中心 NPU 三大死结</a>
+  <a href="#s3">3 · 核心差异总表：C-HA vs M-HA</a>
+  <a href="#s4">4 · 重构一：纯控制面切片与真 UMA</a>
+  <a href="#s5">5 · 重构二：Tile + 512B/扇区双目录</a>
+  <a href="#s6">6 · 重构三：跨 Die L2 DCT 免落盘</a>
+  <a href="#s7">7 · 重构四：NCA 旁路与 CMO 卸载</a>
+  <a href="#s8">8 · 重构五：BDP 队列与请求侧 ROB</a>
+  <a href="#s9">9 · 重构六：零缓存在途归约 ALU</a>
+  <a href="#s10">10 · 重构七：SWB 防死锁与 6-VC</a>
+  <a href="#s11">11 · 内存中心 UMA vs NUMA 建模</a>
+  <a href="#s12">12 · 纯 NPU 封装形态演进路线</a>
+  <a href="#s13">13 · 常见设计误区与微架构红线</a>
+  <a href="#s14">14 · 总结、参考文献与自测解答</a>
+</nav>
+<main>
+<div class="kicker">Pure Multi-AI-Die NPU Architecture · Compute-Side L2 Only · Cacheless Memory-Centric Home Agent</div>
+<h1>纯 NPU 架构从“计算 DIE 中心”到“无缓存内存中心”：<br>Home Agent (HA) 微架构重构指南</h1>
+<p class="sub">聚焦<strong>纯多计算 Die NPU 加速器</strong>（不涉及 CPU+NPU 异构混合）：当所有缓存（核内软件管理 <code>L0/L1/UB</code> 与硬件一致 <code>512B 行 / 128B 扇区化 L2 Cache</code>）<strong>100% 驻留在 NPU 计算 Die 上</strong>，而<strong>内存中心底座（Memory Die / Memory Hub Die）完全不设任何数据缓存（0 MB Cache）</strong>时，Home Agent 从“与计算 Die 本地 L2 共址的 <code>C-HA</code>”演进为“跨 Die 空间解耦的纯控制面主代理 <code>M-HA</code>”，其目录组织、脏行转发、软件 Hint/CMO 协同、在途队列与防死锁机制会发生怎样的根本性重构？</p>
+
+<div class="scope-banner">
+  <b>架构边界声明（回应 Issue #2 严格约束）：</b>① <b>纯 NPU 算力域</b>：所有计算芯粒均为 NPU <code>AI Die</code>（内含 <code>Cube AIC</code>、<code>Vector AIV [SIMD/SIMT]</code>、<code>MTE1/2/3 &amp; NDDMA</code>、<code>STARS</code> 调度器）；② <b>内存中心零数据缓存</b>：Memory Die 上<strong>不放置任何 SLC / MALL / L3 数据缓存（0 MiB Data Cache）</strong>，所有硬件缓存（每颗 AI Die 独立的扇区化 <code>L2 Cache</code>）全部保留在 NPU 计算 Die 内部。
+</div>
+
+<div class="hero-bar"></div>
+<p class="legend">证据徽章约定：<span class="badge src">SRC</span> 本地 CANN 平台配置 / 实测模型与内核源码 · <span class="badge paper">PAPER</span> 架构白皮书 / ISCA / MICRO / HPCA / AMBA CHI 规范 · <span class="badge schem">SCHEMATIC</span> 纯 NPU 微架构模型与 Python 脚本预计算基准算例（所有 ◆ 数值均经脚本严格复算）。</p>
+
+<div class="stat-grid">
+  <div class="stat-box">
+    <div class="num">2.34 → 8.19 TB/s</div>
+    <div class="lbl">剥离计算 Die 边缘 HBM PHY，释放全部海岸线做星型/3D 互连，<b>3.50×</b> 吃满真 UMA 带宽</div>
+  </div>
+  <div class="stat-box purp">
+    <div class="num">84 → 18.0 MiB</div>
+    <div class="lbl">对齐 NPU L2 <code>512B 超行 + 4×128B 扇区</code>，纯目录 SRAM 减 <b>78.6%</b>（0 数据缓存）</div>
+  </div>
+  <div class="stat-box warn">
+    <div class="num">94.5 → 51.0 ns</div>
+    <div class="lbl">无内存侧缓存下靠 <code>DCT</code> 跨 Die L2 直传避免“HBM 落盘折返”，省 <b>100%</b> HBM 往返带宽</div>
+  </div>
+  <div class="stat-box gold">
+    <div class="num">83.21× 归约</div>
+    <div class="lbl">无缓存 MSHR 在途瞬态归约 ALU，在 68 ns HBM 读窗口内实时合并 MoE <code>Scatter-Add</code></div>
+  </div>
+</div>
+
+<h2 id="s0"><span class="no">0</span>架构全景图：当纯 NPU 的 HA 离开计算 Die L2，走向“无缓存内存中心”</h2>
+<p class="mapline">map: <b>全景总图（左：计算 Die 中心 [L2 + C-HA + HBMC 同片共址] → 右：无缓存内存中心 [计算 Die 保有全部 L2，Memory Die 仅含纯控制面 M-HA + Crossbar + HBMC]）</b></p>
+
+<p><b>本章目的（Purpose）。</b>在多计算 Die（Multi-AI-Die）NPU 芯片中，全局统一编址内存（Global Memory, <code>GM</code>）的一致性点（PoC）与序列化点（PoS）究竟该放在哪里？传统方案采用<strong>以计算 Die 为中心</strong>的设计：每颗 AI Die 既包含 <code>Cube/Vector</code> 算力核与片上 <code>L2 Cache</code>，又在计算 Die 内部集成 <code>Home Agent (C-HA)</code>，并通过该 <code>C-HA</code> 就近扩展本 Die 边缘挂载的 HBM/DRAM 控制器。当架构切换为<strong>以 Memory 为中心、且内存中心侧不设任何数据缓存（0 MB Cache，全部 L2 仍留在各颗 NPU 计算 Die 上）</strong>时，HA 与 L2 Cache 之间原本“同硅片紧耦合”的关系被彻底打破。本章通过图 0 给出这一拓扑翻转的全景地图。</p>
+
+<div class="callout check">
+  <b>学习目标（Learning Objectives）：</b>读完本章后，你应当能够：
+  <ol>
+    <li>说清纯 NPU 存储阶梯中<strong>软件管理片上缓冲</strong>（<code>L0A/L0B/L0C/L1/UB</code>，由 MTE 显式搬运与 <code>BufferID</code> 同步，不参与硬件嗅探）与<strong>计算 Die 硬件一致 <code>L2 Cache</code></strong>（<code>512 B 行 / 4 × 128 B 扇区</code>，跨 AI Die 硬件维护一致性）的职责分界。</li>
+    <li>理解<strong>“内存中心无缓存（0 MB SLC）”</strong>这一硬约束带来的核心挑战：M-HA 手里没有任何数据副本，一旦发生跨计算 Die 脏行共享或反向嗅探驱逐，每一个字节要么直传兄弟 AI Die 的 L2，要么直落 HBM DRAM。</li>
+    <li>在图 0 右半幅定位无缓存 <code>NPU M-HA</code> 的七大专用硬件模块，理解它如何用极小的纯控制面目录面积兑现全芯片对称满带宽 UMA。</li>
+  </ol>
+</div>
+
+<h3>纯 NPU 访存体系的独特基因：为什么它跟通用 CPU 完全不同？</h3>
+<p>脱离 NPU 微架构谈 Home Agent 必然南辕北辙。对照本地昇腾 910C 与 950 架构配置实证 <span class="badge src">ascend_910c_microarchitecture.md:10-58</span> <span class="badge paper">Ascend 950 白皮书 §10–11</span>，纯 NPU 芯片的数据流具有四个鲜明的领域特征：</p>
+<ul>
+  <li><strong>核内缓冲显式化（Scratchpad-First）：</strong><code>Cube Core (AIC)</code> 内部的 <code>L1 (512 KB) → L0A/L0B (64 KB) → L0C (128~256 KB)</code> 以及 <code>Vector Core (AIV)</code> 内部的 <code>Unified Buffer (UB, 192~512 KB)</code> 全是软件显式编排的局部存储（SPM）。硬件一致性协议的边界<strong>止步于计算 Die 上的共享 <code>L2 Cache</code></strong>（以及支持全局 Load/Store/Atomic 的 Vector SIMT 通路与 SDMA/CCU 引擎），无需像 CPU 那样追踪几百个核的私有 L1！</li>
+  <li><strong>大缓存行 + 128 B 扇区化（512B Superline / 4 × 128B Sectors）：</strong>NPU 的主力流量是 <code>MTE1/MTE2/MTE3/NDDMA</code> 发起的百字节至兆字节级张量 Tile 突发，因此计算 Die 的 L2 采用 <strong><code>512 B</code> 宽缓存行，并切分为 <code>4 个独立有效/脏位的 128 B 扇区（Sector）</code></strong>，兼顾大块顺序吞吐与 Embedding / 稀疏 KV 索引的 128 B 离散访存。</li>
+  <li><strong>编译器与算子显式 Hint / CMO 驱动：</strong>AI 算子自己最清楚哪块输出是下一步算子立刻要读的中间激活（标为 <code>L2 Allocate</code> 留在计算 Die L2），哪块是只读一次的权重或不再复用的最终输出（标为 <code>Non-Allocate / NCA</code> 绕开 L2 直达 HBM），并在算子边界通过 <code>STARS</code> 硬件调度器与 <code>SDMA CMO (Flush / Invalid / Writeback / Prefetch)</code> 批量管理生命周期。</li>
+  <li><strong>超高带宽时延积（Extreme BDP）：</strong>全芯片 HBM 带宽高达 <code>4 ~ 8+ TB/s</code>，即便按 <code>128 B</code> 扇区计，稳态下全芯片也必须维持<strong>数万笔</strong>并发在途内存事务 <span class="badge src">npu-uma-multidie/golden.py:16-24</span>。</li>
+</ul>
+
+<figure class="fig">
+<svg viewBox="0 0 1120 600" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="纯NPU计算Die中心HA与无缓存内存中心HA全景架构对比图">
+  <defs>
+    <marker id="ar-r" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto">
+      <path d="M0,0 L8,4 L0,8 Z" fill="var(--acc2)"/>
+    </marker>
+    <marker id="ar-t" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto">
+      <path d="M0,0 L8,4 L0,8 Z" fill="var(--acc1)"/>
+    </marker>
+    <marker id="ar-p" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto">
+      <path d="M0,0 L8,4 L0,8 Z" fill="var(--acc5)"/>
+    </marker>
+  </defs>
+
+  <!-- 左半幅：计算 Die 中心纯 NPU -->
+  <rect x="14" y="14" width="494" height="572" rx="12" fill="var(--svg-panel)" stroke="var(--svg-stroke)" stroke-width="1.5"/>
+  <text x="30" y="42" fill="var(--acc2)" font-size="13.8" font-weight="700" font-family="monospace">A · 传统纯 NPU：以计算 DIE 为中心 (Compute-Die-Centric)</text>
+  <text x="30" y="62" fill="var(--svg-mut)" font-size="11.8">每颗 AI Die 捆绑 [算力 + 64MB L2 + C-HA + HBMC]，海岸线被 HBM 与 D2D 撕裂</text>
+
+  <!-- AI Die 2 (请求方) -->
+  <rect x="34" y="84" width="212" height="132" rx="9" fill="var(--svg-box)" stroke="var(--acc4)" stroke-width="1.8"/>
+  <text x="46" y="106" fill="var(--acc4)" font-size="12.2" font-weight="700">NPU AI Die 2 (请求方)</text>
+  <rect x="46" y="116" width="188" height="32" rx="5" fill="var(--acc4-bg)" stroke="var(--acc4)"/>
+  <text x="54" y="136" fill="var(--svg-ink)" font-size="10.8">20 AIC + 40 AIV + MTE2/3 (SPM)</text>
+  <rect x="46" y="156" width="114" height="30" rx="5" fill="var(--acc5-bg)" stroke="var(--acc5)"/>
+  <text x="53" y="175" fill="var(--acc5)" font-size="10.6" font-weight="700">64MB L2 (Miss)</text>
+  <rect x="166" y="156" width="68" height="30" rx="5" fill="var(--acc2-bg)" stroke="var(--acc2)"/>
+  <text x="175" y="175" fill="var(--acc2)" font-size="10.5" font-weight="700">C-HA 2</text>
+  <text x="46" y="204" fill="var(--svg-mut)" font-size="10.4">边缘挂 HBM#2 · 87.5% 条带落在远端</text>
+
+  <!-- AI Die 1 (中间借道过境 Die) -->
+  <rect x="274" y="84" width="214" height="132" rx="9" fill="var(--svg-box)" stroke="var(--acc4)" stroke-width="1.8"/>
+  <text x="286" y="106" fill="var(--acc4)" font-size="12.2" font-weight="700">NPU AI Die 1 (中间过境 Die)</text>
+  <rect x="286" y="116" width="190" height="32" rx="5" fill="var(--acc4-bg)" stroke="var(--acc4)"/>
+  <text x="294" y="136" fill="var(--svg-ink)" font-size="10.8">20 AIC + 40 AIV + STARS</text>
+  <rect x="286" y="156" width="190" height="30" rx="5" fill="var(--acc2-bg)" stroke="var(--acc2)"/>
+  <text x="294" y="175" fill="var(--acc2)" font-size="10.6" font-weight="700">片内 NoC 被迫转发远端流量!</text>
+  <text x="286" y="204" fill="var(--acc2)" font-size="10.4">✗ 横向 D2D 二分带宽卡死在 2.0 TB/s</text>
+
+  <!-- AI Die 0 (Home AI Die) -->
+  <rect x="52" y="250" width="418" height="176" rx="10" fill="var(--svg-box)" stroke="var(--acc4)" stroke-width="2.2"/>
+  <text x="68" y="274" fill="var(--acc4)" font-size="12.8" font-weight="700">NPU AI Die 0 (作为 PA=X 归属地的 Home 计算 Die)</text>
+  <rect x="68" y="288" width="146" height="122" rx="7" fill="var(--acc5-bg)" stroke="var(--acc5)" stroke-width="1.6"/>
+  <text x="78" y="310" fill="var(--acc5)" font-size="11.5" font-weight="700">本地 64MB L2 Cache</text>
+  <text x="78" y="329" fill="var(--svg-ink)" font-size="10.5">• 512B 行 / 4×128B 扇区</text>
+  <text x="78" y="347" fill="var(--svg-ink)" font-size="10.5">• 与本地 AIC/AIV 争抢</text>
+  <text x="78" y="365" fill="var(--svg-ink)" font-size="10.5">  L2 Bank 端口与 NoC</text>
+  <text x="78" y="394" fill="var(--svg-mut)" font-size="10.2">Tag 与 C-HA 同硅片耦合</text>
+
+  <rect x="228" y="288" width="226" height="122" rx="7" fill="var(--acc2-bg)" stroke="var(--acc2)" stroke-width="2"/>
+  <text x="240" y="310" fill="var(--acc2)" font-size="12" font-weight="700">Compute-Side HA (C-HA 0)</text>
+  <text x="240" y="330" fill="var(--svg-ink)" font-size="10.8">• 挤占 3nm 计算 Die 面积与功耗</text>
+  <text x="240" y="349" fill="var(--svg-ink)" font-size="10.8">• 远端 MTE 流穿透计算网达 148.5ns</text>
+  <text x="240" y="368" fill="var(--svg-ink)" font-size="10.8">• HBM 通道数与 AI Die 数量刚性锁死</text>
+  <text x="240" y="394" fill="var(--acc2)" font-size="9.7" font-family="monospace">B_eff = B_D/r = 2.34 TB/s (28.6%)</text>
+
+  <!-- 下挂 HBM -->
+  <rect x="132" y="462" width="260" height="58" rx="8" fill="var(--svg-box)" stroke="var(--svg-stroke)" stroke-width="1.6"/>
+  <text x="152" y="486" fill="var(--svg-ink)" font-size="12" font-weight="700">AI Die 0 边缘本地 HBMC + HBM3E #0</text>
+  <text x="152" y="506" fill="var(--svg-mut)" font-size="10.8">占据计算 Die 海岸线 → 挤压跨 Die D2D 焊球</text>
+
+  <!-- 红色多跳借道箭头 -->
+  <path d="M 246 150 L 272 150" fill="none" stroke="var(--acc2)" stroke-width="2.4" marker-end="url(#ar-r)"/>
+  <path d="M 380 216 L 380 236 L 415 236 L 415 286" fill="none" stroke="var(--acc2)" stroke-width="2.4" stroke-dasharray="5,3" marker-end="url(#ar-r)"/>
+  <path d="M 340 410 L 275 460" fill="none" stroke="var(--acc2)" stroke-width="2.4" marker-end="url(#ar-r)"/>
+  <text x="32" y="556" fill="var(--acc2)" font-size="11.3" font-weight="700">⚠ 远端访存跨 3 跳 AI Die 借道 (148.5 ns)，有效总带宽被二分瓶颈砍至 2.34 TB/s</text>
+
+  <!-- 右半幅：无缓存内存中心纯 NPU -->
+  <rect x="526" y="14" width="580" height="572" rx="12" fill="var(--svg-panel-hi)" stroke="var(--svg-stroke-hi)" stroke-width="2"/>
+  <text x="544" y="42" fill="var(--acc1)" font-size="13.8" font-weight="700" font-family="monospace">B · 目标纯 NPU：以 MEMORY 为中心 (内存侧 0 缓存 · L2 全在计算 Die)</text>
+  <text x="544" y="62" fill="var(--svg-mut)" font-size="11.8">AI Die 保有全部 512MB L2 且剥离 HBMC；Memory Die 仅含纯控制面 M-HA + Xbar + HBMC</text>
+
+  <!-- 顶部 4 组纯 NPU AI Dies (代表 AI Die 0..7) -->
+  <rect x="544" y="80" width="128" height="106" rx="8" fill="var(--svg-box)" stroke="var(--acc4)" stroke-width="1.8"/>
+  <text x="554" y="100" fill="var(--acc4)" font-size="11.5" font-weight="700">NPU AI Die 0..1</text>
+  <text x="554" y="117" fill="var(--svg-mut)" font-size="10.2">AIC/AIV (L0/L1/UB)</text>
+  <rect x="552" y="125" width="112" height="26" rx="4" fill="var(--acc5-bg)" stroke="var(--acc5)"/>
+  <text x="558" y="142" fill="var(--acc5)" font-size="10.3" font-weight="700">64MB 扇区 L2 (§5)</text>
+  <text x="554" y="172" fill="var(--svg-ink)" font-size="10">MTE ROB + L2 Proxy</text>
+
+  <rect x="684" y="80" width="128" height="106" rx="8" fill="var(--svg-box)" stroke="var(--acc4)" stroke-width="1.8"/>
+  <text x="694" y="100" fill="var(--acc4)" font-size="11.5" font-weight="700">NPU AI Die 2..3</text>
+  <text x="694" y="117" fill="var(--svg-mut)" font-size="10.2">AIC/AIV (SIMD/SIMT)</text>
+  <rect x="692" y="125" width="112" height="26" rx="4" fill="var(--acc5-bg)" stroke="var(--acc5)"/>
+  <text x="698" y="142" fill="var(--acc5)" font-size="10.3" font-weight="700">64MB 扇区 L2 (§5)</text>
+  <text x="694" y="172" fill="var(--svg-ink)" font-size="10">Hint=NCA / Allocate</text>
+
+  <rect x="824" y="80" width="128" height="106" rx="8" fill="var(--svg-box)" stroke="var(--acc4)" stroke-width="1.8"/>
+  <text x="834" y="100" fill="var(--acc4)" font-size="11.5" font-weight="700">NPU AI Die 4..5</text>
+  <text x="834" y="117" fill="var(--svg-mut)" font-size="10.2">NDDMA / STARS 2.0</text>
+  <rect x="832" y="125" width="112" height="26" rx="4" fill="var(--acc5-bg)" stroke="var(--acc5)"/>
+  <text x="838" y="142" fill="var(--acc5)" font-size="10.3" font-weight="700">64MB 扇区 L2 (§5)</text>
+  <text x="834" y="172" fill="var(--svg-ink)" font-size="10">SDMA CMO 发起端</text>
+
+  <rect x="964" y="80" width="126" height="106" rx="8" fill="var(--svg-box)" stroke="var(--acc4)" stroke-width="1.8"/>
+  <text x="974" y="100" fill="var(--acc4)" font-size="11.5" font-weight="700">NPU AI Die 6..7</text>
+  <text x="974" y="117" fill="var(--svg-mut)" font-size="10.2">CCU / UB 扩展引擎</text>
+  <rect x="972" y="125" width="110" height="26" rx="4" fill="var(--acc5-bg)" stroke="var(--acc5)"/>
+  <text x="978" y="142" fill="var(--acc5)" font-size="10.3" font-weight="700">64MB 扇区 L2 (§5)</text>
+  <text x="974" y="172" fill="var(--svg-ink)" font-size="10">100% 海岸线连底座</text>
+
+  <!-- 100% 海岸线释放对称直连带 -->
+  <rect x="544" y="198" width="546" height="25" rx="5" fill="var(--svg-box)" stroke="var(--svg-stroke-hi)" stroke-dasharray="4,2"/>
+  <text x="817" y="215" text-anchor="middle" fill="var(--acc1)" font-size="10.5" font-weight="700" font-family="monospace">100% 海岸线对称直连 (3D 1.5ns / 星型 2.5D) · 8.192 TB/s 无过境 · 6-VC 无死锁通道</text>
+
+  <!-- 中央：无缓存 Memory Base / Hub Die -->
+  <rect x="544" y="234" width="546" height="240" rx="10" fill="var(--svg-box)" stroke="var(--acc1)" stroke-width="2.4"/>
+  <text x="558" y="257" fill="var(--acc1)" font-size="12.0" font-weight="700">Cacheless Memory Hub / Base Die · 0 MB 数据缓存 · 16× 纯控制面 [M-HA + HBMC] 切片</text>
+
+  <!-- M-HA 内部 6 大无缓存核心模块 -->
+  <rect x="558" y="270" width="166" height="66" rx="7" fill="var(--acc1-bg)" stroke="var(--acc1)"/>
+  <text x="568" y="290" fill="var(--acc1)" font-size="11.2" font-weight="700">1. NCA 快道 &amp; R-Dir (§7)</text>
+  <text x="568" y="307" fill="var(--svg-ink)" font-size="10.3">128KB 2MB-Tile 区域表</text>
+  <text x="568" y="323" fill="var(--svg-mut)" font-size="10">MTE NCA 流 1ns 零目录直通</text>
+
+  <rect x="734" y="270" width="174" height="66" rx="7" fill="var(--acc5-bg)" stroke="var(--acc5)"/>
+  <text x="744" y="290" fill="var(--acc5)" font-size="11.2" font-weight="700">2. 扇区纯目录 S-Dir (§5)</text>
+  <text x="744" y="307" fill="var(--svg-ink)" font-size="10.3">512B Tag + 4×128B DieMask</text>
+  <text x="744" y="323" fill="var(--svg-mut)" font-size="10">全片仅 18.0MB (无数据SRAM!)</text>
+
+  <rect x="918" y="270" width="158" height="66" rx="7" fill="var(--acc3-bg)" stroke="var(--acc3)"/>
+  <text x="928" y="290" fill="var(--acc3)" font-size="11.2" font-weight="700">3. 1024-MSHR &amp; PoS (§8)</text>
+  <text x="928" y="307" fill="var(--svg-ink)" font-size="10.3">无状态乱序数据切通返回</text>
+  <text x="928" y="323" fill="var(--svg-mut)" font-size="10">ROB 留在 AI Die MTE/L2</text>
+
+  <rect x="558" y="346" width="166" height="68" rx="7" fill="var(--ok-bg)" stroke="var(--ok)"/>
+  <text x="568" y="366" fill="var(--ok)" font-size="11.2" font-weight="700">4. L2↔L2 DCT 交换 (§6)</text>
+  <text x="568" y="383" fill="var(--svg-ink)" font-size="10.3">跨 Die 脏扇区经 Xbar 直传</text>
+  <text x="568" y="399" fill="var(--svg-mut)" font-size="10">51ns 免 HBM 落盘折返！</text>
+
+  <rect x="734" y="346" width="174" height="68" rx="7" fill="var(--acc4-bg)" stroke="var(--acc4)"/>
+  <text x="744" y="366" fill="var(--acc4)" font-size="11.2" font-weight="700">5. 在途归约 ALU (§9)</text>
+  <text x="744" y="383" fill="var(--svg-ink)" font-size="10.3">0 缓存! 借 68ns HBM 读窗</text>
+  <text x="744" y="399" fill="var(--svg-mut)" font-size="10">MSHR 瞬态合并 ScatterAdd</text>
+
+  <rect x="918" y="346" width="158" height="68" rx="7" fill="var(--acc2-bg)" stroke="var(--acc2)"/>
+  <text x="928" y="366" fill="var(--acc2)" font-size="11.2" font-weight="700">6. SWB 信用 &amp; CMO (§10)</text>
+  <text x="928" y="383" fill="var(--svg-ink)" font-size="10.3">8KB 写回 FIFO 预锁防死锁</text>
+  <text x="928" y="399" fill="var(--svg-mut)" font-size="10">SDMA 范围 CMO 精准单播</text>
+
+  <!-- 底部直连 HBMC -->
+  <rect x="558" y="424" width="518" height="38" rx="6" fill="var(--svg-panel)" stroke="var(--acc1)"/>
+  <text x="572" y="447" fill="var(--svg-ink)" font-size="11.3" font-weight="700">8× HBM3E 原生控制器 (128 PC · 8.192 TB/s) + 侧带 L2 edir 全量目录兜底 (零容量驱逐失效)</text>
+
+  <!-- HBM3E 物理堆栈 -->
+  <rect x="544" y="486" width="262" height="54" rx="8" fill="var(--svg-box)" stroke="var(--acc1)" stroke-width="1.8"/>
+  <text x="562" y="509" fill="var(--acc1)" font-size="11.8" font-weight="700">HBM3E Stacks 0..3 (64 GiB)</text>
+  <text x="562" y="527" fill="var(--svg-mut)" font-size="10.5">4.096 TB/s · 对全部 AI Die 严格等距</text>
+
+  <rect x="828" y="486" width="262" height="54" rx="8" fill="var(--svg-box)" stroke="var(--acc1)" stroke-width="1.8"/>
+  <text x="846" y="509" fill="var(--acc1)" font-size="11.8" font-weight="700">HBM3E Stacks 4..7 (64 GiB)</text>
+  <text x="846" y="527" fill="var(--svg-mut)" font-size="10.5">4.096 TB/s · 对全部 AI Die 严格等距</text>
+
+  <!-- 垂直对等箭头 -->
+  <line x1="608" y1="186" x2="608" y2="232" stroke="var(--acc1)" stroke-width="2.2" marker-end="url(#ar-t)"/>
+  <line x1="748" y1="186" x2="748" y2="232" stroke="var(--acc1)" stroke-width="2.2" marker-end="url(#ar-t)"/>
+  <line x1="888" y1="186" x2="888" y2="232" stroke="var(--acc1)" stroke-width="2.2" marker-end="url(#ar-t)"/>
+  <line x1="1027" y1="186" x2="1027" y2="232" stroke="var(--acc1)" stroke-width="2.2" marker-end="url(#ar-t)"/>
+  <line x1="675" y1="474" x2="675" y2="484" stroke="var(--acc1)" stroke-width="2.2" marker-end="url(#ar-t)"/>
+  <line x1="959" y1="474" x2="959" y2="484" stroke="var(--acc1)" stroke-width="2.2" marker-end="url(#ar-t)"/>
+
+  <text x="546" y="564" fill="var(--acc1)" font-size="11.1" font-weight="700">✓ 本地 L2 命中仍为 14.0 ns；HBM 满血 8.192 TB/s 对称真 UMA；Memory Die 零缓存极简高良率</text>
+</svg>
+<figcaption><b>图 0 · 纯多 Die NPU 从“计算 Die 中心”转向“无缓存内存中心”全景架构图。</b>左图（A）中 C-HA 与 L2、HBM 控制器耦合在计算 Die 内，导致计算 Die 海岸线分裂、远端访存多跳借道。右图（B）将全部 8 颗计算 Die 的 64 MiB 扇区化 L2 Cache 完整保留在计算侧（维持 <code>14.0 ns</code> 极速近端命中），而中央/底座 Memory Die <strong>不设任何数据缓存（0 MB Cache）</strong>，专注承载 16 个纯控制面 <code>M-HA</code> 切片、无阻塞数据交叉开关与 8 颗 HBM3E 控制器。<span class="badge schem">SCHEMATIC</span></figcaption>
+</figure>
+
+<div class="callout">
+  <b>核心架构洞察（Lighthouse）：</b>当<strong>“内存中心不设缓存、所有 L2 缓存在 NPU 计算 Die 上”</strong>时，M-HA 的本质从传统的“缓存+内存控制器”蜕变为一颗<strong>“带扇区目录感知与在途流式归约能力的超大规模一致性交叉路由器（Directory-Steered Coherent Crossbar &amp; HBM Sequencer）”</strong>——它的首要使命不再是替计算 Die 缓存数据，而是：① 让不进缓存的 <code>NCA</code> 张量流零目录开销直通 HBM；② 让驻留在某颗计算 Die L2 中的脏激活张量通过 <code>DCT</code> 直接切通转发给兄弟计算 Die L2（绝不落盘 HBM 折返！）；③ 在不持有任何持久缓存的前提下保障数万笔 128B 并发请求的序列化与无死锁写回。
+</div>
+
+<h2 id="s1"><span class="no">1</span>纯 NPU 贯穿基准算例设定 ◆</h2>
+<p class="mapline">map: <b>全篇定量标尺（8 颗纯 NPU AI Die × 64 MiB 扇区 L2 + 0 MiB 缓存 Memory Die + 128 GiB HBM3E）</b></p>
+
+<p>为精确量化架构迁移前后的每一项带宽、延迟与 SRAM 面积账本，我们建立如下等算力、等 L2 容量、等 HBM 规格的纯 NPU 对照基准，并在后续每章追踪同一组 NPU 访存事务：</p>
+
+<div class="card ex">
+  <span class="t">◆ 纯 NPU 基准芯片参数与三大追踪事务（PYTHON 脚本预计算校验）</span>
+  <ul>
+    <li><strong>NPU 计算侧（8 颗同构 AI Die，保有全芯片 100% 缓存）：</strong>
+      每颗 AI Die 含 <code>20 × Cube Core (AIC)</code> + <code>40 × Vector Core (AIV, 支持双发射 SIMD 与 SIMT 寄存器访存)</code> + <code>MTE1/2/3 &amp; NDDMA</code> + <code>STARS</code> 调度分片 + <strong><code>64 MiB 扇区化 L2 Cache</code></strong>（全芯片计算侧合计 <code>160 AIC + 320 AIV</code>，<strong><code>512 MiB L2 Cache</code></strong>）。L2 采用 NPU 原生几何：<strong><code>512 B 超行（Superline）= 4 × 128 B 扇区（Sector）</code></strong>，全芯片共 <code>1,048,576 条超行 / 4,194,304 个 128B 扇区</code>，本 Die L2 命中延迟 <code>t<sub>L2</sub> = 14.0 ns</code>。</li>
+    <li><strong>内存侧（Memory Center = 0 MiB 数据缓存 + 128 GiB HBM3E）：</strong>
+      物理主存为 <code>8 × HBM3E 堆栈</code>（单堆栈 <code>1024 GB/s</code>，总带宽 <code>B<sub>H</sub> = 8192 GB/s = 8.192 TB/s</code>，48-bit 物理地址 <code>PA[47:0]</code>）。<strong>Memory Die 上数据缓存严格为 <code>0 MiB</code></strong>，划分为 <strong><code>16 个无缓存 M-HA 切片</code></strong>（每切片直驱半颗 HBM3E = 8 个伪通道 PC，管辖带宽 <code>512 GB/s</code>）。</li>
+    <li><strong>对照方案 A（计算 Die 中心 C-HA）：</strong>8 颗 AI Die 按 <code>4×2</code> 2.5D Mesh 互连（单跳 <code>t<sub>D2D,2.5D</sub> = 4.5 ns</code> + 过境 AI Die 片内 NoC <code>t<sub>NoC</sub> = 6.0 ns</code> = <code>10.5 ns/跳</code>），每颗 AI Die 内置 2 个 C-HA 切片并挂载 1 颗 HBM3E。由于计算 Die 海岸线被 HBM PHY 占去一半，跨 Mesh 共享远端有效负载二分上限为 <code>B<sub>D</sub> = 2048 GB/s</code> <span class="badge src">npu-uma-multidie/golden.py:7</span>。</li>
+    <li><strong>对照方案 B（无缓存内存中心 M-HA）：</strong>8 颗 AI Die 剥离 HBM PHY 与全局 HA，100% 海岸线通过 3D 垂直键合（<code>t<sub>D2D,3D</sub> = 1.5 ns</code>）或等距 2.5D 星型互连（<code>4.5 ns</code>）直连中央无缓存 Memory Die（片内高基数交换网 <code>t<sub>Xbar</sub> = 3.5 ns</code>，纯目录 M-HA 查表 <code>t<sub>MHA</sub> = 3.5 ns</code>，HBM3E 颗粒访问 <code>t<sub>HBM</sub> = 68.0 ns</code>）。</li>
+    <li><strong>三大贯穿追踪事务：</strong>
+      <ol>
+        <li><strong>跨 Die 生产者-消费者激活扇区 <code>X</code>（<code>PA = 0x0000_1A40_8380</code>，128B Sector #3）：</strong><code>AI Die 0</code> 的 FixPipe/MTE3 以 <code>L2 Allocate</code> 写入融合算子中间结果，紧接着 <code>AI Die 2</code> 的 MTE2/SIMT 读取消费。</li>
+        <li><strong>大模型只读权重 / 写直达输出流 <code>T</code>（<code>64 MiB</code> 连续张量，带 <code>L2 Hint = Non-Allocate [NCA]</code>）：</strong>8 颗 AI Die 并发流式拉取，既不进计算 Die L2，也不在 Memory Die 缓存。</li>
+        <li><strong>MoE 跨 Die 动态路由累加张量 <code>Z</code>（<code>1,024 次</code>并发 <code>BF16/FP32 Scatter-Add / SIMT AtomicAdd</code>）：</strong>8 颗 AI Die 同时向同一组专家负载计数或梯度行做归约更新。</li>
+      </ol>
+    </li>
+  </ul>
+</div>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr>
+      <th>纯 NPU 关键架构指标</th>
+      <th>计算 Die 中心 (C-HA + 计算侧 L2)</th>
+      <th>无缓存内存中心 (0-Cache M-HA + 计算侧 L2)</th>
+      <th>差异根源与定量结论 <span class="badge schem">SCHEMATIC</span></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>均匀条带化可持续有效 HBM 带宽</td>
+      <td class="num">2,340.57 GB/s (28.57%)</td>
+      <td class="num">8,192.00 GB/s (100.0%)</td>
+      <td>消除 <code>r=87.5%</code> 远端跨计算 Mesh 二分瓶颈 <code>B<sub>D</sub>/r</code>，有效带宽提升 <b>3.50×</b></td>
+    </tr>
+    <tr>
+      <td>本计算 Die L2 Cache 命中延迟</td>
+      <td class="num">14.0 ns</td>
+      <td class="num">14.0 ns</td>
+      <td>全部 <code>512 MiB</code> L2 仍保留在 AI Die 内，算子近端复用<strong>零退化</strong></td>
+    </tr>
+    <tr>
+      <td>L2 未命中下探 HBM 延迟（空载）</td>
+      <td class="num">近 91.5 / 远3跳 148.5 ns<br>(全片加权均 122.25 ns)</td>
+      <td class="num">全片恒定 101.5 ns (3D)<br>NCA 快道 89.0 ns</td>
+      <td>牺牲 12.5% 侥幸本地 HBM 的 10 ns，换取消灭 87.5% 远端多跳长尾，达成<strong>真·对称 UMA</strong></td>
+    </tr>
+    <tr>
+      <td>跨 AI Die L2 脏扇区读取（AI2 读 AI0 脏 L2）</td>
+      <td class="num">91.5 ns（三角跨网路由）</td>
+      <td class="num">51.0 ns（DCT 经底座直传）<br><small>若无 DCT 落盘折返则需 94.5 ns</small></td>
+      <td>因内存侧 0 缓存，M-HA 必须引导 L2↔L2 <code>DCT</code> 切通，省去 HBM 读写往返</td>
+    </tr>
+    <tr>
+      <td>追踪 512 MiB 计算侧 L2 的目录 SRAM</td>
+      <td class="num">分散耦合于各 Die L2<br>(若按 64B 独立建表需 84 MiB)</td>
+      <td class="num">18.0 MiB S-Dir + 128 KiB R-Dir<br>(每切片仅 1.125 MiB)</td>
+      <td>对齐 NPU <code>512B 超行 + 4×128B 扇区</code>，Memory Die 仅需极小纯目录面积</td>
+    </tr>
+    <tr>
+      <td>8-Die 1,024 次并发原子 / Scatter-Add</td>
+      <td class="num">93.696 µs（L2 脏行乒乓）</td>
+      <td class="num">1.126 µs（MSHR 在途合并）</td>
+      <td>无需内存侧 Cache！利用 68 ns HBM 读等待窗在途累加，提速 <b>83.21×</b>（仅 16 次 HBM 写）</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="s2"><span class="no">2</span>计算 DIE 中心 NPU 的三大物理死结</h2>
+<p class="mapline">map: <b>图 0 左半幅（海岸线零和分裂 → <code>B_D / r</code> 二分带宽截断 → 借道干扰与算存锁死）</b></p>
+
+<p>在单 AI Die（如单颗 DaVinci 芯片配 4 颗 HBM2E）时代，把 <code>L2 Cache + HA + HBMC</code> 全放在同一颗计算 Die 上是天经地义的。但当大模型训练与长上下文 Decode 迫使单封装扩展到 <strong>2~8 颗 NPU 计算 Die、128~288 GB HBM3E/HBM4</strong> 时，以计算 Die 为中心的 HA 架构会撞上三堵物理硬墙：</p>
+
+<h3>死结一：计算 Die 海岸线分裂（Shoreline Split）与远端二分带宽截断</h3>
+<p>一颗 NPU 计算 Die 的周长（海岸线，Shoreline）是极其稀缺的物理常数。在计算 Die 中心架构下，每颗 AI Die 的边缘既要摆放宽达数千微凸块的 <strong>HBM PHY</strong>（通过 C-HA 扩展主存），又要摆放连接其他 AI Die 的 <strong>D2D PHY</strong>。两者在硅片边缘展开残酷的零和博弈：HBM 堆栈挂得越多，留给跨 AI Die 互连的海岸线就越窄，8 颗 AI Die 无法实现全带宽全互连（Full-Mesh），只能退化为 2D Mesh 或双环拓扑。</p>
+<p>将本地多 Die NPU 性能模型 <span class="badge src">npu-uma-multidie/golden.py:6-13</span> 代入我们的 8-Die 算例：当大张量按异或条带均匀分布在全芯片 8 颗 HBM3E（总带宽 <code>B<sub>H</sub> = 8192 GB/s</code>）上以消除 Bank 热点时，任意一颗 AI Die 的 MTE2 读取请求有 <strong><code>r = 7/8 = 87.5%</code></strong> 的概率落在其他 7 颗 AI Die 的 C-HA 上！受限于共享跨 Die 网络预算 <code>B<sub>D</sub> = 2048 GB/s</code>，全芯片实际能喂给 Cube/Vector 核心的有效带宽上界被死死卡在：</p>
+
+<div class="formula">B<sub>effective</sub> ≤ min( B<sub>H</sub>, B<sub>D</sub> ÷ r ) = min( 8192 GB/s, 2048 GB/s ÷ 0.875 ) = <b>2,340.57 GB/s</b>（HBM 带宽利用率仅 <b>28.57%</b>！）</div>
+
+<p>高达 <strong><code>71.43%</code></strong> 的昂贵 HBM3E 带宽因为跨不过计算 Die 之间的 D2D 二分截面而彻底作废！软件团队被迫耗费巨大精力在算子编译器里做手工 NUMA 分区、权重冗余复制和通信重排，把统一编址 UMA 硬生生又写回了分布式分片代码。</p>
+
+<h3>死结二：跨 Die 借道寄生流量抢占本地 <code>L2 ↔ MTE</code> 黄金通道</h3>
+<p>在 <code>4×2</code> 计算 Die Mesh 中，全芯片所有点对之间的精确平均曼哈顿距离为 <code>1.75 跳</code>（最远对角线达 <code>4 跳</code>，3 跳远端 HBM 往返延迟高达 <code>148.5 ns</code>）。更糟糕的是，当 <code>AI Die 2</code> 跨网去读 <code>AI Die 0</code> 归属的 HBM 时，返回的 128B/512B 数据流必须<strong>借道穿过中间 <code>AI Die 1</code> 以及宿主 <code>AI Die 0</code> 的片上互联网络（NoC）</strong>，直接与宿主 Die 内部正在全速运转的 <code>L2 Cache ↔ MTE1/MTE2</code> 本土算子争抢片上路由通道、仲裁周期与功耗预算，引发严重的跨算子尾延迟抖动（Barrier Straggler）。</p>
+
+<h3>死结三：算力型号与内存规格（如 PR 与 DT 双形态）无法解耦演进</h3>
+<p>正如昇腾 950 白皮书所展示的，推理 Prefill/推荐场景需要大容量适中带宽内存（如 950PR：128 GB / 1.6 TB/s），而训练与 Decode 场景需要超高带宽 HBM（如 950DT：144 GB / 4.0+ TB/s） <span class="badge paper">Ascend 950 白皮书 §2</span>。如果把 C-HA、全量嗅探目录与特定内存介质控制器深度焊死在 2nm/3nm 的 NPU 计算 Die 内部，每次调整内存容量配比、更换 HBM3E/HBM4 代际或扩展计算 Die 颗数，都必须重新设计并流片最昂贵的计算 Die。</p>
+
+<h2 id="s3"><span class="no">3</span>核心差异总纲：当内存侧“零缓存”而计算侧“全缓存”时，HA 变了什么？</h2>
+<p class="mapline">map: <b>直接回答核心命题：Compute-Centric NPU C-HA vs Cacheless Memory-Centric NPU M-HA 七维结构对比</b></p>
+
+<p>很多工程师在初次构想“以内存为中心且内存侧无缓存”的架构时，容易产生一个错觉：<em>“既然内存 Die 上不放 Cache，那内存 Die 上的 HA 岂不就是一个简单的地址路由开关 + HBM 控制器？”</em></p>
+<p><strong>大错特错！</strong>正因为 <strong>NPU 计算 Die 上依然保有总计 512 MiB 的硬件一致可写 L2 Cache，而 Memory Die 上一字节缓存都没有（0 MB Cache）</strong>，<code>M-HA</code> 与 <code>L2 Cache</code> 从“同片共址”变成了“跨 Die 分离”，使得 <code>M-HA</code> 的微架构职责发生了以下<strong>七大本质差异</strong>：</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr>
+      <th>设计维度</th>
+      <th>计算 Die 中心 NPU HA (<code>C-HA</code>)</th>
+      <th>无缓存内存中心 NPU HA (<code>Cacheless M-HA</code>)</th>
+      <th>为什么“内存侧 0 缓存 + 计算侧全 L2”强制要求此改变？</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><b>1. HA 与 L2 的物理关系</b></td>
+      <td><b>同硅片紧耦合</b>：<code>C-HA</code> 就长在归属 AI Die 的 L2 Bank 旁边，查目录与读 L2 数据同片完成</td>
+      <td><b>跨 Die 空间彻底解耦</b>：Memory Die <strong>仅存目录 Tag（0 数据阵列）</strong>；全部 L2 数据阵列远在上方 8 颗 AI Die 上</td>
+      <td>M-HA 命中目录时<strong>自己手里无数据可回</strong>，只能指挥下层 HBM 吐数据，或指挥某颗上方 AI Die 的 L2 吐数据</td>
+    </tr>
+    <tr>
+      <td><b>2. 跨 Die 脏 L2 共享路径</b></td>
+      <td>请求飞往 Home AI Die；若脏行就在 Home Die L2 则当场读出返回；若在第三颗 Die 则走 Mesh 三角转发</td>
+      <td><b>强制要求底座切通直传（<code>DCT</code>）</b>：M-HA 查目录定位脏主 <code>AI Die 0</code> 后，令其经底座 Xbar 直传消费者 <code>AI Die 2</code>（<code>51.0 ns</code>）</td>
+      <td>因内存侧<strong>无 SLC 截留脏行</strong>，若不走 <code>DCT</code> 而让脏行“先写回 HBM 再从 HBM 读出”，延迟劣化至 <code>94.5 ns</code> 且浪费双倍 HBM 带宽！</td>
+    </tr>
+    <tr>
+      <td><b>3. 一致性目录粒度</b></td>
+      <td>常与本地 L2 Bank Tag 复用或按单缓存行组织，受单计算 Die 面积限制</td>
+      <td><b>NPU 原生双层纯目录</b>：<code>128 KiB</code> 的 <code>2 MiB Tile R-Dir</code> + <code>18.0 MiB</code> 的 <code>512B 超行 / 4×128B 扇区 S-Dir</code></td>
+      <td>精准匹配 NPU 计算侧 L2 的 <code>512B/128B</code> 扇区微架构与 MTE 大块访问，在无数据缓存的底座上把目录 SRAM 压到每切片仅 <code>1.125 MiB</code></td>
+    </tr>
+    <tr>
+      <td><b>4. 软件 Hint (<code>NCA</code>) 与 <code>CMO</code></b></td>
+      <td><code>NCA</code> 请求仍需跨计算网绕去宿主 Die 的 C-HA；范围 <code>CMO</code> 需广播扫描多颗 AI Die</td>
+      <td><b><code>NCA</code> 1ns 旁路直通 HBM</b>；范围 <code>CMO (Flush/Inv)</code> 由 M-HA 查掩码<strong>定向单播</strong>至真正持脏的 AI Die</td>
+      <td>既然内存侧无缓存且请求携带 <code>NCA</code>（计算侧 L2 也不缓存），M-HA 确认无脏别名后可完全跳过 <code>S-Dir</code> 零开销喂入 HBMC</td>
+    </tr>
+    <tr>
+      <td><b>5. 在途 BDP 与重排缓冲 (<code>ROB</code>)</b></td>
+      <td>部分命中本地/宿主 L2 分担了延迟；C-HA 队列较浅</td>
+      <td><b>每切片 <code>1024-MSHR</code> + 无状态乱序切通返回</b>；保序 <code>ROB</code> 严格留在计算 Die 的 <code>MTE/L2</code></td>
+      <td>落到无缓存 M-HA 的未命中 100% 都要扛完完整 HBM 延迟！若在 M-HA 做数据保序重排，会被迫长出几十 MB 数据 SRAM 违背无缓存原则</td>
+    </tr>
+    <tr>
+      <td><b>6. 跨 Die 原子与归约 (<code>Scatter-Add</code>)</b></td>
+      <td>128B 扇区在各颗 AI Die 的 L2 之间做 RFO 独占乒乓（<code>93.7 µs / 1024 ops</code>），或锁死在宿主 Die L2</td>
+      <td><b>无缓存在途 MSHR 瞬态归约 ALU</b>：借 <code>68 ns</code> HBM 读等待窗在 MSHR 寄存器内实时累加合并（<code>1.13 µs</code>，<b>83.2×</b>）</td>
+      <td>证明<strong>不需要内存侧 Cache</strong> 也能做近存原子！用几个 KB 的在途事务累加寄存器替代缓存驻留，排空即刷回 HBM</td>
+    </tr>
+    <tr>
+      <td><b>7. 反向失效与写回防死锁</b></td>
+      <td>C-HA 驱逐目录时可将脏数据暂存进本地同片的 L2 Cache 兜底</td>
+      <td><b><code>SWB</code> 写回信用预锁死律</b>：发脏嗅探前必须在 <code>8 KiB SWB</code> FIFO 中预留 HBM 写槽信用</td>
+      <td>内存侧<strong>没有任何 Cache 可暂存被踢出的脏数据</strong>！一旦嗅探吐回 128B 脏扇区而 HBM 写队列满，无预留信用必发硅片级死锁</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+  <div class="callout check">
+  <b>自测思考题 3.1（参考解答见 §14）：</b>在“内存侧 0 缓存、所有 L2 都在 NPU 计算 Die”的架构下，与传统计算中心架构相比，那一小部分（8 Die 下占 <code>12.5%</code>）原本恰好落在“本计算 Die 本地 HBM”上的 L2 未命中读请求，空载延迟实际上变快了还是变慢了？为什么在真实 NPU 大算子中，整体性能反而大幅胜出？
+</div>
+
+<h2 id="s4"><span class="no">4</span>重构一：纯控制面 M-HA 切片化、512B 超行异或哈希与真·UMA</h2>
+<p class="mapline">map: <b>图 0 右侧骨架（100% 海岸线释放 + 16× 纯控制面 <code>[M-HA + HBMC]</code> 切片 + 512B 超行异或打散）</b></p>
+
+<h3>1. 海岸线解放：从“有远近之分的伪 UMA”到“全对称真 UMA”</h3>
+<p>当所有 HBM 控制器与全局 HA 从 NPU 计算 Die 剥离并下沉至中央 Memory Base/Hub Die 后，每颗 NPU 计算 Die 的四周（或 3D 垂直底面）彻底摆脱了 HBM PHY 的物理束缚，<strong>100% 的跨 Die 互连带宽全部用于直连中央 Memory Die</strong>：</p>
+<ul>
+  <li>每颗 AI Die 独享通往 Memory Die 的 <code>≥ 1024 GB/s</code> 双向无阻塞通道，8 颗 AI Die 聚合互连带宽 <code>B<sub>D</sub> = 8192 GB/s = B<sub>H</sub></code>。</li>
+  <li>任何一颗 AI Die 访问 <code>128 GiB</code> 全局地址空间中的任意一个字节，物理跳数恒定为 <strong><code>1 跳（AI Die → Memory Die）</code></strong>，不再穿过任何其他 AI Die 的内部 NoC，<strong>远端惩罚因子消除，全芯片从 NUMA 型伪 UMA 升级为物理等距的真·UMA（True Uniform Memory Access）</strong>。</li>
+</ul>
+
+<h3>2. 对齐 NPU 512B L2 超行的多段异或切片哈希（Superline-Aligned XOR Hashing）</h3>
+<p>Memory Die 内部按物理通道划分为 <code>16 个对称的无缓存 [M-HA + 8-PC HBMC] 切片</code>。这里有一个与通用 CPU 截然不同的微架构细节：<strong>NPU M-HA 的切片交织粒度必须对齐计算侧 L2 Cache 的 <code>512 B</code> 超行（即从 <code>PA[9]</code> 起步，而非 CPU 的 64B <code>PA[6]</code>）！</strong></p>
+<p>为什么？因为计算侧 L2 的一条 <code>512 B</code> 超行包含 4 个连续的 <code>128 B</code> 扇区（<code>Sector 0..3</code>），共享同一个 L2 Tag。如果按 128B 把同一条 512B 超行的 4 个扇区打散到 4 个不同的 M-HA 切片上，那么：① 4 个 M-HA 切片就得重复存储 4 份相同的超行 Tag（目录面积暴涨 4 倍）；② 当 <code>MTE2</code> 发起一笔标准的 512B 满行突发读取时，会被拆碎成 4 笔跨切片事务！因此，最精妙的硬件交织是以 <strong><code>512 B</code>（<code>PA[8:0]</code> 为超行内偏移，其中 <code>PA[8:7]</code> 选择 <code>Sector 0..3</code>）</strong> 为基本交织原子，对 <code>PA[12:9]</code>、<code>PA[20:17]</code> 与 <code>PA[28:25]</code> 执行三段异或哈希（兼容昇腾 950 L2 升级的高位异或交织思想 <span class="badge paper">Ascend 950 白皮书 §11</span>）：</p>
+
+<pre><code><span class="cm">// 纯 NPU 无缓存 M-HA 16 切片地址路由与扇区提取（对齐计算 Die L2 512B Superline / 128B Sector）</span>
+<span class="kw">struct</span> <span class="ty">npu_mha_addr_t</span> {
+    <span class="ty">uint4_t</span>  slice_id;     <span class="cm">// 目标 M-HA 切片号 (0..15)，对应 HBM3E 堆栈号 = slice_id &gt;&gt; 1</span>
+    <span class="ty">uint2_t</span>  sector_idx;   <span class="cm">// 512B 超行内的 128B 扇区号 (0..3) = PA[8:7]</span>
+    <span class="ty">uint14_t</span> sdir_set;     <span class="cm">// 切片内 S-Dir 集合索引 (16,384 Sets) = PA[26:13]</span>
+    <span class="ty">uint21_t</span> sdir_tag;     <span class="cm">// 超行目录标签 = {PA[47:27]} (配合异或可逆折叠，零别名丢失)</span>
+};
+
+<span class="kw">static inline</span> <span class="ty">uint4_t</span> <span class="kw">npu_mha_slice_hash</span>(<span class="ty">uint48_t</span> pa) {
+    <span class="ty">uint4_t</span> s_low  = (pa &gt;&gt; <span class="hi">9</span>)  &amp; <span class="hi">0xF</span>;  <span class="cm">// PA[12:9]  : 512B..4KB 连续 Tile 条带化</span>
+    <span class="ty">uint4_t</span> s_mid  = (pa &gt;&gt; <span class="hi">17</span>) &amp; <span class="hi">0xF</span>;  <span class="cm">// PA[20:17] : 128KB..1MB 矩阵行跨步打散</span>
+    <span class="ty">uint4_t</span> s_high = (pa &gt;&gt; <span class="hi">25</span>) &amp; <span class="hi">0xF</span>;  <span class="cm">// PA[28:25] : 32MB..256MB 大张量通道打散</span>
+    <span class="kw">return</span> s_low ^ s_mid ^ s_high;
+}</code></pre>
+
+<div class="card ex">
+  <span class="t">◆ 算例追踪 §4：128B 激活扇区 X (PA = 0x0000_1A40_8380) 的无缓存 M-HA 路由与带宽释放</span>
+  <p>解析 <code>PA = 0x0000_1A40_8380</code>：所属 512B 超行基址为 <code>0x0000_1A40_8200</code>；扇区号 <code>PA[8:7] = 11₂ = Sector #3</code>；三段异或输入分别为 <code>PA[12:9] = 0001₂ (1)</code>、<code>PA[20:17] = 0000₂ (0)</code>、<code>PA[28:25] = 1101₂ (13)</code>，得出 <code>Slice_ID = 1 ⊕ 0 ⊕ 13 = 1100₂ = 12</code>（直驱 <strong><code>HBM3E Stack #6</code></strong>）。</p>
+  <p>在传统计算中心 8-Die Mesh 下，均匀读取跨全片条带化的张量被 <code>B<sub>D</sub>/r = 2,340.57 GB/s</code> 卡住，且 3 跳远端访问高达 <code>148.5 ns</code>（全片平均 <code>122.25 ns</code>）；在无缓存内存中心下，8 颗 AI Die 对称直达 16 个 M-HA 切片，<strong>可持续有效带宽跃升 <code>3.50×</code> 至满血 <code>8,192.0 GB/s</code></strong>，全片任意位置 HBM 未命中延迟收敛至恒定 <strong><code>101.5 ns</code></strong>（若带 <code>NCA</code> Hint 更低至 <strong><code>89.0 ns</code></strong>）。</p>
+</div>
+
+<h2 id="s5"><span class="no">5</span>重构二：NPU 原生双粒度纯目录（<code>128 KiB R-Dir</code> + <code>18 MiB 扇区 S-Dir</code>）</h2>
+<p class="mapline">map: <b>图 0 右侧模块 1 &amp; 2（0 数据 SRAM 前提下，如何用极小硅片面积精确追踪计算侧 512 MiB L2？）</b></p>
+
+<p>既然 Memory Die 上<strong>没有一字节的数据缓存</strong>，M-HA 上唯一占面积的存储体就是<strong>追踪上方 8 颗 AI Die 的 <code>512 MiB</code> L2 Cache 里到底缓存了哪些块、哪些扇区是脏的“纯目录（Pure Coherence Directory）”</strong>。如果照搬传统 CPU HA 的 64B 逐行建表方案，为了以 <code>2.0×</code> 相联度余量覆盖 <code>512 MiB</code> 计算侧缓存（需 1,677 万项），光目录就要在 Memory Die 上吃掉 <strong><code>84.0 MiB</code></strong> 高速 SRAM；即便按 128B 独立建表也要 <strong><code>41.0 MiB</code></strong>。</p>
+<p>针对纯 NPU 访存规律，我们设计<strong>“粗细结合、扇区共享 Tag、主存内联兜底”的三层零冗余纯目录体系</strong>，把全芯片 M-HA 的片上 SRAM 压到惊人的 <strong><code>18.125 MiB</code>（单切片仅 <code>1.133 MiB</code>）</strong>：</p>
+
+<figure class="fig">
+<svg viewBox="0 0 1080 355" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="纯NPU无缓存M-HA双粒度目录R-Dir与512B四扇区S-Dir位域结构图">
+  <!-- 左侧：三级过滤漏斗 -->
+  <rect x="14" y="14" width="490" height="327" rx="10" fill="var(--svg-panel)" stroke="var(--svg-stroke)"/>
+  <text x="28" y="38" fill="var(--acc1)" font-size="12.8" font-weight="700" font-family="monospace">A · 纯 NPU M-HA 目录三级过滤漏斗 (0 MB 数据缓存)</text>
+
+  <rect x="28" y="54" width="462" height="76" rx="7" fill="var(--ok-bg)" stroke="var(--ok)" stroke-width="1.8"/>
+  <text x="40" y="75" fill="var(--ok)" font-size="11.5" font-weight="700">第 1 级 · R-Dir (2 MiB Tile 区域表 · 全芯片仅 128.0 KiB!)</text>
+  <text x="40" y="94" fill="var(--svg-ink)" font-size="10.6">65,536 项 × 16-bit 覆盖完整 128 GiB HBM；单拍拦截三类主力大张量：</text>
+  <text x="40" y="113" fill="var(--svg-mut)" font-size="10.3">① NCA 免缓存流  ② 只读共享权重广播  ③ 单 AI Die 独占算子私有区 → 免入 S-Dir!</text>
+
+  <rect x="28" y="144" width="462" height="92" rx="7" fill="var(--acc5-bg)" stroke="var(--acc5)" stroke-width="1.8"/>
+  <text x="40" y="165" fill="var(--acc5)" font-size="11.5" font-weight="700">第 2 级 · S-Dir (512B 超行 + 4×128B 扇区目录 · 全芯片 18.0 MiB)</text>
+  <text x="40" y="185" fill="var(--svg-ink)" font-size="10.6">仅追踪跨 AI Die 共享/可写驻留 L2 的活跃超行 (2,097,152 项 = 2.0× 覆盖 512MB L2)</text>
+  <text x="40" y="204" fill="var(--svg-ink)" font-size="10.5">每切片 16,384 Sets × 8-Way = 1.125 MiB；精确定位每个 128B 扇区在哪些 AI Die</text>
+  <text x="40" y="222" fill="var(--acc5)" font-size="10.2" font-family="monospace">相比 64B 建表 (84.0 MiB) 节省 78.57% 片上 SRAM！</text>
+
+  <rect x="28" y="250" width="462" height="75" rx="7" fill="var(--svg-box)" stroke="var(--acc1)" stroke-dasharray="4,2"/>
+  <text x="40" y="271" fill="var(--acc1)" font-size="11.5" font-weight="700">第 3 级 · HBM 侧带内联目录 edir (覆盖全部 2.68 亿条 512B 超行)</text>
+  <text x="40" y="290" fill="var(--svg-ink)" font-size="10.5">借用 HBM3E 每 512B 突发的侧带元数据冗余位存放 40-bit 扇区共享状态；</text>
+  <text x="40" y="308" fill="var(--ok)" font-size="10.4" font-weight="700">✓ S-Dir 满集干净共享超行无损下溢至 edir，零强制反向失效打断计算 Die L2！</text>
+
+  <!-- 右侧：72-bit S-Dir 表项精确比特布局 -->
+  <rect x="520" y="14" width="546" height="327" rx="10" fill="var(--svg-panel-hi)" stroke="var(--svg-stroke-hi)"/>
+  <text x="536" y="38" fill="var(--acc1)" font-size="12.8" font-weight="700" font-family="monospace">B · S-Dir 单条 512B 超行目录项精确位域 (仅 72 bits = 9 Bytes)</text>
+
+  <!-- 位域条 -->
+  <rect x="536" y="58" width="112" height="52" fill="var(--svg-box)" stroke="var(--acc1)" stroke-width="1.8"/>
+  <text x="550" y="81" fill="var(--acc1)" font-size="11.2" font-weight="700">21b Tag</text>
+  <text x="546" y="99" fill="var(--svg-mut)" font-size="9.8">PA[47:27] 共享</text>
+
+  <rect x="648" y="58" width="82" height="52" fill="var(--acc5-bg)" stroke="var(--acc5)" stroke-width="1.8"/>
+  <text x="656" y="81" fill="var(--acc5)" font-size="10.8" font-weight="700">Sec0: 10b</text>
+  <text x="655" y="99" fill="var(--svg-ink)" font-size="9.6">2bSt+8bMask</text>
+
+  <rect x="730" y="58" width="82" height="52" fill="var(--acc5-bg)" stroke="var(--acc5)" stroke-width="1.8"/>
+  <text x="738" y="81" fill="var(--acc5)" font-size="10.8" font-weight="700">Sec1: 10b</text>
+  <text x="737" y="99" fill="var(--svg-ink)" font-size="9.6">2bSt+8bMask</text>
+
+  <rect x="812" y="58" width="82" height="52" fill="var(--acc5-bg)" stroke="var(--acc5)" stroke-width="1.8"/>
+  <text x="820" y="81" fill="var(--acc5)" font-size="10.8" font-weight="700">Sec2: 10b</text>
+  <text x="819" y="99" fill="var(--svg-ink)" font-size="9.6">2bSt+8bMask</text>
+
+  <rect x="894" y="58" width="84" height="52" fill="var(--acc2-bg)" stroke="var(--acc2)" stroke-width="2"/>
+  <text x="902" y="81" fill="var(--acc2)" font-size="10.8" font-weight="700">Sec3: 10b</text>
+  <text x="900" y="99" fill="var(--acc2)" font-size="9.6">UD · Die0=01</text>
+
+  <rect x="978" y="58" width="72" height="52" fill="var(--svg-box)" stroke="var(--acc3)" stroke-width="1.8"/>
+  <text x="986" y="81" fill="var(--acc3)" font-size="10.6" font-weight="700">11b ECC</text>
+  <text x="985" y="99" fill="var(--svg-mut)" font-size="9.6">3bLRU+8b</text>
+
+  <!-- 详细编码解释卡 -->
+  <rect x="536" y="128" width="514" height="196" rx="8" fill="var(--svg-box)" stroke="var(--svg-stroke)"/>
+  <text x="550" y="151" fill="var(--svg-ink)" font-size="11.5" font-weight="700">单个 128B 扇区 10-bit 状态槽的无冗余编码技巧：</text>
+  <text x="550" y="173" fill="var(--svg-ink)" font-size="10.8" font-family="monospace">• SectorState [9:8] (2 bits):</text>
+  <text x="564" y="192" fill="var(--svg-mut)" font-size="10.5">00 = Invalid (无任何 AI Die 的 L2 持有该 128B 扇区)</text>
+  <text x="564" y="210" fill="var(--svg-mut)" font-size="10.5">01 = Shared-Clean (多颗 AI Die 的 L2 持有只读干净扇区，HBM 值最新)</text>
+  <text x="564" y="228" fill="var(--svg-mut)" font-size="10.5">10 = Unique-Clean (单颗 AI Die 独占干净，本地写升级需通知或静默转脏)</text>
+  <text x="564" y="246" fill="var(--acc2)" font-size="10.5" font-weight="700">11 = Unique-Dirty (单颗 AI Die 的 L2 持有未落盘脏扇区，HBM 值已过期!)</text>
+  <text x="550" y="271" fill="var(--svg-ink)" font-size="10.8" font-family="monospace">• AI_Die_Mask [7:0] (8 bits):</text>
+  <text x="564" y="290" fill="var(--svg-mut)" font-size="10.5">Shared 态下为 8 颗 AI Die 的共享位图；Unique-Dirty 态下为 One-Hot 编码</text>
+  <text x="564" y="308" fill="var(--acc1)" font-size="10.5" font-weight="700">（例如 8'b0000_0001 直接定位脏主为 AI Die 0，省去独立的 3-bit Owner 字段！）</text>
+</svg>
+<figcaption><b>图 1 · 无缓存 Memory Die 上的双粒度纯目录（<code>R-Dir</code> + <code>512B/128B S-Dir</code>）结构图。</b>4 个相邻 128B 扇区共享同一个 21-bit 超行 Tag，并在 Unique-Dirty 态用 One-Hot 位图兼任 Owner 指针，使单切片仅凭 <code>1.125 MiB</code> SRAM 即可精准守护全芯片 <code>512 MiB</code> 计算侧 L2。<span class="badge schem">SCHEMATIC</span></figcaption>
+</figure>
+
+<h3>为什么 <code>R-Dir</code>（2 MiB 区域表）在纯 NPU 上能挡掉 90% 的目录流量？</h3>
+<p>与通用 CPU 满内存碎片化的 64B 对象完全不同，NPU 运行时的内存分配器（如 CANN / PyTorch NPU Caching Allocator）天然按 <strong><code>2 MiB</code> 大页 / Tensor 块</strong>对齐分配权重、KV Cache 页与算子输入输出工作区。整块 <code>128 GiB</code> HBM 一共只有 <code>128 GiB ÷ 2 MiB = 65,536</code> 个区域！</p>
+<p>我们在 M-HA 最前端放置一张仅 <strong><code>128.0 KiB</code></strong>（每切片仅 <strong><code>8.0 KiB</code></strong> 寄存器/SRAM，1 周期零冲突直查）的 <strong><code>R-Dir</code> 线性表</strong>，为每个 2 MiB 物理块记录 4 种区域一致性模式：</p>
+<ol>
+  <li><strong><code>R_NCA</code>（免缓存直通区）：</strong>流式权重或写直达输出区，无任何 AI Die L2 驻留，M-HA 直接绕过 <code>S-Dir</code> 读写 HBM（延迟立省 2.5 ns 且零目录污染）。</li>
+  <li><strong><code>R_RO_SHARED</code>（只读广播共享区）：</strong>如多 Die Tensor-Parallel 共享的冻结权重或公共 Prefix KV 页，允许任意 AI Die 缓存在各自本地 L2 中，但硬件禁止写入——<strong>完全不需要在 <code>S-Dir</code> 分配逐行共享位图</strong>，只在页释放重用时根据 <code>R-Dir</code> 的 8-bit 区域掩码做一次批量 L2 Invalidate！</li>
+  <li><strong><code>R_SINGLE_DIE(k)</code>（单计算 Die 私有工作区）：</strong>整块 2 MiB Tensor 在当前算子阶段仅由 <code>AI Die k</code> 独占读写并驻留 <code>AI Die k</code> 的本地 L2——跨 Die 无共享，同样免占 <code>S-Dir</code> 槽位！</li>
+  <li><strong><code>R_FINE_SDIR</code>（跨 Die 细粒度共享区）：</strong>仅当两颗及以上 AI Die 对同一 2 MiB 区域发生读写交错（如跨 Die 融合算子边界交换、SIMT 共享结构、动态专家表）时，硬件自动将该区域升级为 <code>R_FINE_SDIR</code>，下沉到 <code>18.0 MiB</code> 的扇区级 <code>S-Dir</code> 精确追踪到每一个 <code>128 B</code> 扇区。</li>
+</ol>
+
+<h2 id="s6"><span class="no">6</span>重构三：无内存缓存下的跨 Die L2-to-L2 直接转发（DCT）</h2>
+<p class="mapline">map: <b>图 0 右侧模块 4（当 Memory Die 上 0 MB 缓存时，如何避免跨 Die 脏扇区读写遭遇“HBM 落盘折返”性能悬崖？）</b></p>
+
+<p>这一章剖析<strong>“内存中心无缓存（0 MB Cache）”约束下最关键的一条数据通路重构</strong>。请看一个高频发生的真实 NPU 融合算子场景：在 <code>AI Die 0</code> 上，前序 GEMM 算子通过 <code>FixPipe / MTE3</code> 将刚算出的 <code>128 B</code> 激活扇区 <code>X</code>（带 <code>L2 Hint = Allocate</code>）写进了 <strong><code>AI Die 0</code> 本地的 64 MiB L2 Cache</strong>（此时 <code>AI Die 0</code> 的 L2 持有 <code>Unique-Dirty</code> 最新值 <code>V1</code>，而底层 HBM3E 里还是过期的旧值 <code>V0</code>）。紧接着，在跨 Die 流水线或环状通信的下一步，<code>AI Die 2</code> 的 <code>MTE2</code> 或 <code>SIMT</code> 核发起对 <code>X</code> 的读取请求！</p>
+
+<h3>如果没有 DCT，“无缓存内存中心”会发生什么灾难？（HBM Bounce 折返惩罚）</h3>
+<p>在有内存侧大容量 SLC 的芯片里，Memory Die 可以把脏数据截留在底座 SLC 里慢慢服务。<strong>但我们的 Memory Die 上一字节缓存都没有！</strong>如果无缓存 M-HA 采用最朴素的“先写回主存、再从主存读出（HBM Writeback-then-Read Bounce）”逻辑：</p>
+<ol>
+  <li><code>AI Die 2</code> 的读请求下穿到 <code>M-HA Slice #12</code>（耗时 <code>25.5 ns</code>），M-HA 查 <code>S-Dir</code> 发现 <code>Sec3 = [UD, Die0]</code>；</li>
+  <li>M-HA 向 <code>AI Die 0</code> 发嗅探，从 <code>AI Die 0</code> 本地 L2 读出 128B 脏扇区 <code>V1</code> 送回 Memory Die（<code>+16.0 ns</code>）；</li>
+  <li>由于 Memory Die 无缓存可存，必须将 <code>V1</code> 排入 HBM3E 写队列触发一次 DRAM 写事务并经历读写总线翻转（Write-to-Read Turnaround，<code>+45.0 ns</code>），然后再把数据发给 <code>AI Die 2</code>（<code>+8.0 ns</code>）——<strong>单次跨 Die 读延迟暴涨至 <code>94.5 ns</code>，且原本在片上 L2 就能解决的一次共享，凭空吞掉了 <code>128B 写 + 128B 读 = 256B</code> 的宝贵 HBM 带宽！</strong></li>
+</ol>
+
+<figure class="fig">
+<svg viewBox="0 0 1080 305" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="无缓存Memory Die下HBM落盘折返与M-HA引导L2到L2直接缓存转发DCT对比图">
+  <!-- 上轨：反面教材 HBM Bounce -->
+  <rect x="14" y="14" width="1052" height="124" rx="9" fill="var(--svg-panel)" stroke="var(--acc2-bd)"/>
+  <text x="28" y="38" fill="var(--acc2)" font-size="12.5" font-weight="700" font-family="monospace">✗ 反面设计 · HBM 落盘折返 (HBM Bounce)：因底座无缓存而被迫先写 HBM 再发回 — 耗时 94.5 ns，白烧 HBM 带宽</text>
+
+  <rect x="28" y="54" width="176" height="66" rx="6" fill="var(--acc4-bg)" stroke="var(--acc4)"/>
+  <text x="38" y="76" fill="var(--acc4)" font-size="11" font-weight="700">① AI Die 2 L2 Miss</text>
+  <text x="38" y="95" fill="var(--svg-ink)" font-size="10.3">下穿 M-HA#12 (25.5 ns)</text>
+
+  <rect x="220" y="54" width="210" height="66" rx="6" fill="var(--acc5-bg)" stroke="var(--acc5)"/>
+  <text x="230" y="76" fill="var(--acc5)" font-size="11" font-weight="700">② 嗅探 AI Die 0 脏 L2</text>
+  <text x="230" y="95" fill="var(--svg-ink)" font-size="10.3">取出 128B 脏扇区 (+16.0 ns)</text>
+
+  <rect x="446" y="54" width="334" height="66" rx="6" fill="var(--acc2-bg)" stroke="var(--acc2)" stroke-width="1.8"/>
+  <text x="458" y="76" fill="var(--acc2)" font-size="11" font-weight="700">③ 底座 0 缓存 → 被迫排入 HBM 写队列落盘!</text>
+  <text x="458" y="95" fill="var(--svg-ink)" font-size="10.3">DRAM 写提交 + 读写翻转惩罚 (+45.0 ns)</text>
+
+  <rect x="796" y="54" width="252" height="66" rx="6" fill="var(--acc2-bg)" stroke="var(--acc2)"/>
+  <text x="808" y="76" fill="var(--acc2)" font-size="11" font-weight="700">④ 返回 AI Die 2 (+8.0 ns)</text>
+  <text x="808" y="95" fill="var(--acc2)" font-size="10.5" font-weight="700">合计 94.5 ns · HBM 带宽腰斩</text>
+
+  <!-- 下轨：正解 M-HA 引导 DCT L2-to-L2 切通 -->
+  <rect x="14" y="156" width="1052" height="134" rx="9" fill="var(--svg-panel-hi)" stroke="var(--acc1-bd)"/>
+  <text x="28" y="180" fill="var(--acc1)" font-size="12.5" font-weight="700" font-family="monospace">✓ 正解设计 · M-HA 引导跨 Die L2↔L2 切通直传 (Peer DCT Cut-Through) — 仅 51.0 ns (-46.0%)，0 HBM 访问，0 底座缓存</text>
+
+  <rect x="28" y="196" width="196" height="74" rx="6" fill="var(--acc4-bg)" stroke="var(--acc4)"/>
+  <text x="38" y="218" fill="var(--acc4)" font-size="11" font-weight="700">① AI2 → M-HA 查 S-Dir</text>
+  <text x="38" y="237" fill="var(--svg-ink)" font-size="10.3">命中 Sec3=[UD, Die0]</text>
+  <text x="38" y="254" fill="var(--svg-mut)" font-size="10">控制面耗时 25.5 ns</text>
+
+  <rect x="240" y="196" width="246" height="74" rx="6" fill="var(--acc1-bg)" stroke="var(--acc1)"/>
+  <text x="250" y="218" fill="var(--acc1)" font-size="11" font-weight="700">② 发 SnpSharedFwd(Dst=AI2)</text>
+  <text x="250" y="237" fill="var(--svg-ink)" font-size="10.3">携带目标 Die2 + SinkSlotID</text>
+  <text x="250" y="254" fill="var(--svg-mut)" font-size="10">AI0 L2 读出扇区 (+16.0 ns)</text>
+
+  <rect x="502" y="196" width="318" height="74" rx="6" fill="var(--ok-bg)" stroke="var(--ok)" stroke-width="2"/>
+  <text x="514" y="218" fill="var(--ok)" font-size="11" font-weight="700">③ 128B 经底座 Xbar 纯电路切通直传 AI2 L2!</text>
+  <text x="514" y="237" fill="var(--svg-ink)" font-size="10.3">AI0 下行(1.5) + Xbar(3.5) + AI2 上行(1.5) + 落槽(3.0)</text>
+  <text x="514" y="254" fill="var(--ok)" font-size="10.2" font-weight="700">= +9.5 ns! 不进 M-HA 队列，不碰 HBM 颗粒!</text>
+
+  <rect x="836" y="196" width="212" height="74" rx="6" fill="var(--acc3-bg)" stroke="var(--acc3)"/>
+  <text x="848" y="218" fill="var(--acc3)" font-size="11" font-weight="700">④ 脏主权平滑策略</text>
+  <text x="848" y="237" fill="var(--svg-ink)" font-size="10.2">模式A: 移交 UD 给消费者 AI2</text>
+  <text x="848" y="254" fill="var(--svg-mut)" font-size="10">模式B: 异步后台懒写回 SWB</text>
+</svg>
+<figcaption><b>图 2 · 无缓存 Memory Die 上的跨计算 Die 脏扇区传递机制对比。</b>通过将控制面（M-HA 查目录发 <code>SnpSharedFwd</code>）与数据面（Memory-Die 高基数交叉开关直接切通转发 <code>AI Die 0 L2 → AI Die 2 L2</code>）解耦，在严格保持底座 <code>0 MB 缓存</code> 的同时，把跨 Die 生产者-消费者握手延迟压缩至 <code>51.0 ns</code>（比传统计算中心 3 跳三角转发 <code>91.5 ns</code> 快 <code>44.3%</code>）。<span class="badge paper">AMBA CHI DCT</span> <span class="badge schem">SCHEMATIC</span></figcaption>
+</figure>
+
+<h3>无缓存 DCT 的精妙细节：脏位（Dirty Bit）归谁保管？</h3>
+<p>注意一个极容易被忽略的一致性不变量：<strong>既然 <code>AI Die 0</code> 把未落盘的脏数据直接切通传给了 <code>AI Die 2</code>，而 Memory Die 上又没有 SLC 截留这份脏数据、HBM 里也还是旧值 <code>V0</code>，那么谁来继续替全芯片保管这份“尚未落盘的脏义务（Dirty Responsibility）”？</strong> M-HA 根据请求类型提供两种零开销模式：</p>
+<ul>
+  <li><strong>单消费者流水移交（<code>ReadOnce / MoveDirty</code> → 脏主权迁移 <code>Dirty Ownership Migration</code>）：</strong>在 NPU 算子流水线（如 Ring-Attention 或跨 Die Pipeline）中，<code>AI Die 2</code> 拿走 <code>AI Die 0</code> 的中间块后 <code>AI Die 0</code> 通常不再修改，或者由 <code>AI Die 2</code> 继续累加修改。此时 <code>AI Die 0 L2</code> 降为干净（或直接释放），<strong>脏主权（<code>PD</code>, Pass-Dirty）随 128B 数据包直接移交给 <code>AI Die 2 L2</code></strong>，M-HA 将 <code>S-Dir</code> 改为 <code>Sec3 = [UD, Die2]</code>，全程 <strong>0 次 HBM 写操作</strong>！</li>
+  <li><strong>多消费者只读扇出（<code>1-to-N Multicast DCT</code> + 背景流式洗脏）：</strong>当 <code>AI Die 0</code> 算出的激活块需要同时喂给 <code>AI Die 1..3</code> 多颗计算 Die 时，Memory-Die Crossbar 支持<strong>硬件多播复制（1 份上行入站，Xbar 扇出 3 份下行直灌 <code>AI Die 1..3 L2</code>）</strong>，同时第 4 个分支顺路滑入 M-HA 的 <code>8 KiB SWB</code> 流式写回 FIFO 异步落盘 HBM，随即把 <code>S-Dir</code> 切换为干净共享态 <code>[SC, Mask=0000_1111]</code>！</li>
+</ul>
+
+<h2 id="s7"><span class="no">7</span>重构四：NPU 显式访存语义硬件协同（<code>L2 Hint / NCA</code> 与 <code>SDMA CMO</code>）</h2>
+<p class="mapline">map: <b>图 0 右侧模块 1 &amp; 6（把 NPU 编译器与 STARS 调度器的软件先验知识转化为 M-HA 的硬件短路快道）</b></p>
+
+<p>通用 CPU 的 HA 只能被动猜测访存局部性；而现代 NPU 指令集（如昇腾 <code>MTE2/MTE3/NDDMA</code> 的 <code>L2 Hint</code> 与 <code>SDMA CMO</code> <span class="badge paper">Ascend 950 白皮书 §11</span>）已经在每条搬运指令里明确告诉了硬件数据的生命周期。在“内存中心无缓存、L2 全在计算 Die”架构下，M-HA 将这四类 NPU 原生访存语义映射为四条定制硬件通路：</p>
+
+<figure class="fig">
+<svg viewBox="0 0 1080 315" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="纯NPU四类原生访存指令在无缓存M-HA中的硬件执行路径图">
+  <rect x="12" y="12" width="1056" height="291" rx="10" fill="var(--svg-panel)" stroke="var(--svg-stroke)"/>
+  <text x="28" y="37" fill="var(--acc1)" font-size="13" font-weight="700" font-family="monospace">纯 NPU 访存指令 → 无缓存 M-HA 四路硬件协同引擎</text>
+
+  <!-- 路 1：MTE NCA -->
+  <rect x="28" y="52" width="1024" height="54" rx="7" fill="var(--svg-box)" stroke="var(--ok)" stroke-width="1.8"/>
+  <rect x="28" y="52" width="214" height="54" rx="7" fill="var(--ok-bg)" stroke="var(--ok)"/>
+  <text x="38" y="74" fill="var(--ok)" font-size="11.3" font-weight="700">① MTE Hint = Non-Allocate</text>
+  <text x="38" y="93" fill="var(--svg-mut)" font-size="10.2">流式权重读 / 最终输出写直达 (NCA)</text>
+  <text x="256" y="74" fill="var(--svg-ink)" font-size="10.8" font-weight="600">计算侧跳过本地 L2 查找（省 10ns）→ M-HA 查 8KB R-Dir 确认无脏别名（1ns）→ 直灌 HBM3E 控制器！</text>
+  <text x="256" y="93" fill="var(--ok)" font-size="10.4" font-weight="700">✓ 端到端读延迟仅 89.0 ns；0 次 S-Dir 分配，100% 保护计算侧 L2 与底座 S-Dir 中的热激活数据不被冲刷</text>
+
+  <!-- 路 2：MTE Allocate -->
+  <rect x="28" y="116" width="1024" height="54" rx="7" fill="var(--svg-box)" stroke="var(--acc5)" stroke-width="1.6"/>
+  <rect x="28" y="116" width="214" height="54" rx="7" fill="var(--acc5-bg)" stroke="var(--acc5)"/>
+  <text x="38" y="138" fill="var(--acc5)" font-size="11.3" font-weight="700">② MTE Hint = L2 Allocate</text>
+  <text x="38" y="157" fill="var(--svg-mut)" font-size="10.2">算子间复用中间激活 / KV 热块</text>
+  <text x="256" y="138" fill="var(--svg-ink)" font-size="10.8" font-weight="600">优先命中本 AI Die 64MB L2 (14.0ns)；未命中下穿 M-HA 查 S-Dir：兄弟 L2 持脏则走 51ns DCT，否则 101.5ns 读 HBM</text>
+  <text x="256" y="157" fill="var(--svg-mut)" font-size="10.4">写分配时若整扇区 128B 全覆写 (WriteUniqueFull)，直接向旧持有 Die 发异步 SnpMakeInvalid，免读旧值</text>
+
+  <!-- 路 3：SDMA CMO -->
+  <rect x="28" y="180" width="1024" height="54" rx="7" fill="var(--svg-box)" stroke="var(--acc1)" stroke-width="1.6"/>
+  <rect x="28" y="180" width="214" height="54" rx="7" fill="var(--acc1-bg)" stroke="var(--acc1)"/>
+  <text x="38" y="202" fill="var(--acc1)" font-size="11.3" font-weight="700">③ SDMA 范围 CMO &amp; Stash</text>
+  <text x="38" y="221" fill="var(--svg-mut)" font-size="10.2">Flush / Invalid / Target-Prefetch</text>
+  <text x="256" y="202" fill="var(--svg-ink)" font-size="10.8" font-weight="600">范围 Flush/Inv 卸载至 M-HA：按 S-Dir 的 AI_Die_Mask 仅向持脏 Die 单播命令，其余 AI Die 本地 L2 零干扰！</text>
+  <text x="256" y="221" fill="var(--acc1)" font-size="10.4" font-weight="600">CMO Prefetch 因底座无缓存，由 M-HA 读出 HBM 后定向投送 (Target-Stash) 进指定消费者 AI Die k 的 L2！</text>
+
+  <!-- 路 4：SIMT / CCU -->
+  <rect x="28" y="244" width="1024" height="47" rx="7" fill="var(--svg-box)" stroke="var(--acc4)" stroke-width="1.6"/>
+  <rect x="28" y="244" width="214" height="47" rx="7" fill="var(--acc4-bg)" stroke="var(--acc4)"/>
+  <text x="38" y="265" fill="var(--acc4)" font-size="11.3" font-weight="700">④ Vector SIMT &amp; 在途归约</text>
+  <text x="38" y="282" fill="var(--svg-mut)" font-size="10.2">128B 细粒度相干 / Scatter-Add</text>
+  <text x="256" y="265" fill="var(--svg-ink)" font-size="10.8" font-weight="600">SIMT 普通访存走计算 Die L2 + M-HA S-Dir 扇区相干；跨 Die 争用 AtomicAdd 直接进入 M-HA MSHR 在途合并器 (§9)</text>
+  <text x="256" y="282" fill="var(--svg-mut)" font-size="10.3">STARS 调度栅栏只需确认目标 M-HA 切片的 SWB 与在途 MSHR 排空即可安全触发跨卡 CCU/UB RDMA 发送</text>
+</svg>
+<figcaption><b>图 3 · 纯 NPU 四类指令语义与无缓存 M-HA 的硬件协同映射。</b>尤其注意第 ③ 路中的 <code>CMO Prefetch</code>：因为 Memory Die 无缓存，一切预取的落点不再是底座，而是通过 <code>Target-Stash</code> 精确推入下一阶段即将执行该 Tile 的目标计算 Die L2。<span class="badge paper">Ascend 950 白皮书 §11</span> <span class="badge schem">SCHEMATIC</span></figcaption>
+</figure>
+
+<h2 id="s8"><span class="no">8</span>重构五：128B 扇区 BDP 在途队列（1024-MSHR）与“请求侧重排 ROB”铁律</h2>
+<p class="mapline">map: <b>图 0 右侧模块 3（无内存缓存放大在途窗口压力 → 为什么保序 ROB 绝不能放在 Memory Die 上？）</b></p>
+
+<h3>1. 为什么“内存侧无缓存”对 M-HA 的 MSHR 并发深度要求反而更苛刻？</h3>
+<p>这是一个必须算清的定量反直觉事实：如果在 Memory Die 上放了大容量 SLC，超过一半的请求在 <code>5 ns</code> 内就命中返回了，MSHR 周转极快；<strong>而当 Memory Die 严格 0 缓存、所有 L2 都在计算 Die 上时，凡是计算 Die L2 没拦住而下穿到 M-HA 的未命中请求，除少量 <code>DCT</code> 外，几乎 100% 都要结结实实走完整个 HBM DRAM 的排队、行激活与读取全周期！</strong></p>
+<p>按照 NPU 的 <code>128 B</code> 扇区请求粒度应用 <strong>Little 定律（<code>L = λ · W</code>）</strong>：</p>
+<ul>
+  <li>单个 M-HA 切片带宽为 <code>512 GB/s</code>，折合 <code>128 B</code> 扇区请求到达率：<code>λ<sub>slice</sub> = 512 GB/s ÷ 128 B = <b>4.0 笔扇区请求 / 纳秒 (4.0 Greq/s)</b></code>（单切片内设 <code>2 条 2.0 GHz</code> 或 <code>4 条 1.0 GHz</code> 并行子管道，直驱半颗 HBM3E 的 <code>8 个伪通道 PC</code>）。</li>
+  <li>空载 HBM 服务驻留窗口 <code>W = 74.0 ns</code> 时，每切片至少需 <code>4.0 × 74.0 = 296</code> 个在途 MSHR；但在真实大算子满带宽负载下，HBM Bank 行冲突与读写切换会将控制器驻留窗口拉长至 <strong><code>192 ~ 250 ns</code></strong>（端到端含互连往返达 <code>400 ns</code>，对照 <code>npu-uma-multidie</code> 基准：全芯片 <code>8192 GB/s × 400 ns ÷ 128 B = 25,600</code> 笔在途请求 <span class="badge src">npu-uma-multidie/golden.py:8-18</span>）！</li>
+  <li>因此，无缓存 M-HA 每个切片必须配备 <strong><code>1,024 个轻量级无数据 MSHR 槽位</code></strong>（全芯片 16 切片共 <strong><code>16,384 个 M-HA 在途槽</code></strong>，配合互连链路上的在途包，轻松撑满 <code>25,600+</code> 的全芯片带宽时延积）！</li>
+</ul>
+
+<div class="formula">单切片无缓存 MSHR 深度： N<sub>MSHR/slice</sub> ≥ ceil( 4.0 req/ns × 192.0 ns ) = 768 → 工程配置 <b>1,024 项/切片</b>（全芯片 <b>16,384 项</b>）</div>
+
+<h3>2. 无缓存铁律：为什么乱序重排缓冲（ROB）必须留在计算 Die 的 MTE/L2？</h3>
+<p>由于 16 个 M-HA 切片和 128 个 HBM3E 伪通道各自独立调度（命中 Open Row 的后发请求会先读出数据，撞上 Precharge 的先发请求会晚出数据），从 HBM 返回的 128B 数据包天然是<strong>高度乱序（Out-of-Order）</strong>的。如果有人试图在 M-HA 里把一个大 DMA 请求的数据包“排好序再发回计算 Die”，那么 16,384 个在途槽 × 128B 就迫使 Memory Die 塞进 <code>2+ MiB</code> 甚至数十 MiB 的高速多端口数据暂存 SRAM——这就变相违背了“内存侧极简无缓存”的初衷！</p>
+<p><strong>正确微架构——源端预分配槽位 + M-HA 无状态切通（Sink-Allocated Slot &amp; Stateless Cut-Through）：</strong></p>
+<ol>
+  <li><strong>源端占坑：</strong>计算 Die 上的 <code>MTE2/NDDMA</code> 或 <code>L2 Miss Fill Unit</code> 在发出每笔 128B 请求前，先在<strong>计算 Die 本地</strong>的 <code>L2 Fill Buffer / MTE 目标 UB 偏移表</code> 中预留好落点，并在请求包头附上 <code>{Src_AI_Die[2:0], Sink_Slot_ID[11:0]}</code>。</li>
+  <li><strong>底座零驻留切通：</strong>M-HA 的 1,024 个 MSHR 槽里<strong>只存 36-bit 控制元数据（地址冲突链 + <code>Src_AI_Die</code> + <code>Sink_Slot_ID</code>），不存一字节返回数据</strong>！HBM 控制器一旦吐出 128B 数据拍，M-HA 立即贴上 <code>{Src_AI_Die, Sink_Slot_ID}</code> 标签，当拍通过交叉开关切通（Cut-Through）射回请求方 AI Die，由请求方 AI Die 按 <code>Sink_Slot_ID</code> 直接对号入座写入本地 L2 或 UB！</li>
+</ol>
+
+<figure class="fig">
+<svg viewBox="0 0 1090 325" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="单个无缓存NPU M-HA切片五级纯控制面与数据切通微架构框图">
+  <rect x="12" y="12" width="1066" height="301" rx="11" fill="var(--svg-panel)" stroke="var(--svg-stroke-hi)" stroke-width="1.8"/>
+  <text x="28" y="37" fill="var(--acc1)" font-size="12.8" font-weight="700" font-family="monospace">Cacheless NPU M-HA Slice #12 微架构 (0 MB 数据缓存 · 1.133 MiB 纯目录 · 1024 无数据 MSHR · 512 GB/s 切通)</text>
+
+  <!-- S0 -->
+  <rect x="28" y="54" width="166" height="202" rx="8" fill="var(--svg-box)" stroke="var(--acc4)" stroke-width="1.8"/>
+  <text x="38" y="75" fill="var(--acc4)" font-size="11.3" font-weight="700">S0 · 6-VC 入口与信用</text>
+  <rect x="38" y="86" width="146" height="36" rx="5" fill="var(--acc4-bg)" stroke="var(--acc4)"/>
+  <text x="46" y="108" fill="var(--svg-ink)" font-size="10.3">VC0: MTE/SIMT/CMO 请求</text>
+  <rect x="38" y="128" width="146" height="36" rx="5" fill="var(--ok-bg)" stroke="var(--ok)"/>
+  <text x="46" y="150" fill="var(--ok)" font-size="10.3" font-weight="700">VC2: SnpRsp (无条件吸收)</text>
+  <rect x="38" y="170" width="146" height="72" rx="5" fill="var(--acc2-bg)" stroke="var(--acc2)"/>
+  <text x="46" y="190" fill="var(--acc2)" font-size="10.3" font-weight="700">SWB 写回信用门控</text>
+  <text x="46" y="207" fill="var(--svg-ink)" font-size="9.8">发脏嗅探前必锁 1 个</text>
+  <text x="46" y="223" fill="var(--svg-ink)" font-size="9.8">8KB SWB FIFO 槽 (§10)</text>
+
+  <!-- S1 -->
+  <rect x="210" y="54" width="174" height="202" rx="8" fill="var(--svg-box)" stroke="var(--ok)" stroke-width="1.8"/>
+  <text x="220" y="75" fill="var(--ok)" font-size="11.3" font-weight="700">S1 · 8KB R-Dir &amp; NCA 快道</text>
+  <rect x="220" y="86" width="154" height="72" rx="5" fill="var(--ok-bg)" stroke="var(--ok)"/>
+  <text x="228" y="106" fill="var(--ok)" font-size="10.5" font-weight="700">2MiB Tile R-Dir (8 KiB)</text>
+  <text x="228" y="124" fill="var(--svg-ink)" font-size="10">• R_NCA → 1ns 直通 HBMC</text>
+  <text x="228" y="141" fill="var(--svg-ink)" font-size="10">• R_RO / R_SINGLE → 免SDir</text>
+  <rect x="220" y="168" width="154" height="74" rx="5" fill="var(--acc1-bg)" stroke="var(--acc1)"/>
+  <text x="228" y="188" fill="var(--acc1)" font-size="10.5" font-weight="700">SDMA CMO 展开器</text>
+  <text x="228" y="206" fill="var(--svg-ink)" font-size="9.9">范围 Flush/Inv 按掩码</text>
+  <text x="228" y="223" fill="var(--svg-ink)" font-size="9.9">转化为精准单播嗅探</text>
+
+  <!-- S2 -->
+  <rect x="400" y="54" width="222" height="202" rx="8" fill="var(--svg-box)" stroke="var(--acc5)" stroke-width="2"/>
+  <text x="412" y="75" fill="var(--acc5)" font-size="11.3" font-weight="700">S2 · 扇区纯目录 S-Dir &amp; MSHR</text>
+  <rect x="412" y="86" width="198" height="68" rx="5" fill="var(--acc5-bg)" stroke="var(--acc5)"/>
+  <text x="420" y="106" fill="var(--acc5)" font-size="10.5" font-weight="700">512B/4×128B S-Dir (1.125MB)</text>
+  <text x="420" y="124" fill="var(--svg-ink)" font-size="10">16,384 Sets × 8-Way × 72b</text>
+  <text x="420" y="140" fill="var(--svg-mut)" font-size="9.8">纯 Tag/Mask，0 字节数据缓存!</text>
+  <rect x="412" y="164" width="198" height="78" rx="5" fill="var(--acc3-bg)" stroke="var(--acc3)"/>
+  <text x="420" y="184" fill="var(--acc3)" font-size="10.5" font-weight="700">1024 无数据 MSHR + PoS</text>
+  <text x="420" y="202" fill="var(--svg-ink)" font-size="10">• 仅存 SrcDie + SinkSlotID</text>
+  <text x="420" y="218" fill="var(--svg-ink)" font-size="10">• 同扇区写后读冲突保序链</text>
+  <text x="420" y="234" fill="var(--acc3)" font-size="9.8" font-family="monospace">支撑 192~256ns 满载 HBM 窗口</text>
+
+  <!-- S3 -->
+  <rect x="638" y="54" width="198" height="202" rx="8" fill="var(--svg-box)" stroke="var(--acc1)" stroke-width="1.8"/>
+  <text x="648" y="75" fill="var(--acc1)" font-size="11.3" font-weight="700">S3 · 在途归约 &amp; 瞬态写缓冲</text>
+  <rect x="648" y="86" width="178" height="82" rx="5" fill="var(--acc4-bg)" stroke="var(--acc4)"/>
+  <text x="656" y="106" fill="var(--acc4)" font-size="10.5" font-weight="700">In-Flight Combining ALU</text>
+  <text x="656" y="124" fill="var(--svg-ink)" font-size="9.9">32×128B 瞬态累加槽 (4KB)</text>
+  <text x="656" y="140" fill="var(--svg-ink)" font-size="9.9">在 68ns HBM 读窗实时合并</text>
+  <text x="656" y="156" fill="var(--acc4)" font-size="9.8" font-weight="700">排空即刷 HBM (非持久缓存)</text>
+  <rect x="648" y="176" width="178" height="66" rx="5" fill="var(--acc2-bg)" stroke="var(--acc2)"/>
+  <text x="656" y="196" fill="var(--acc2)" font-size="10.5" font-weight="700">8 KiB SWB 写回 FIFO</text>
+  <text x="656" y="214" fill="var(--svg-ink)" font-size="9.9">64×128B 脏写回合并突发队列</text>
+  <text x="656" y="230" fill="var(--svg-mut)" font-size="9.7">凑齐伪通道突发即排入 HBM</text>
+
+  <!-- S4 -->
+  <rect x="852" y="54" width="210" height="202" rx="8" fill="var(--svg-box)" stroke="var(--acc1)" stroke-width="1.8"/>
+  <text x="862" y="75" fill="var(--acc1)" font-size="11.3" font-weight="700">S4 · 无阻塞切通 Xbar &amp; HBMC</text>
+  <rect x="862" y="86" width="190" height="74" rx="5" fill="var(--ok-bg)" stroke="var(--ok)"/>
+  <text x="870" y="106" fill="var(--ok)" font-size="10.5" font-weight="700">Data Cut-Through &amp; DCT</text>
+  <text x="870" y="124" fill="var(--svg-ink)" font-size="9.9">• HBM 读回贴 SinkSlot 直射</text>
+  <text x="870" y="141" fill="var(--svg-ink)" font-size="9.9">• AI Die L2↔L2 脏扇区切通</text>
+  <rect x="862" y="170" width="190" height="72" rx="5" fill="var(--svg-panel)" stroke="var(--acc1)"/>
+  <text x="870" y="190" fill="var(--acc1)" font-size="10.5" font-weight="700">8-PC HBM3E MC + 侧带 edir</text>
+  <text x="870" y="208" fill="var(--svg-ink)" font-size="9.9">512 GB/s 持续带宽</text>
+  <text x="870" y="225" fill="var(--svg-mut)" font-size="9.7">STARS QoS 优先级队列调度</text>
+
+  <text x="36" y="286" fill="var(--acc1)" font-size="11" font-weight="700" font-family="monospace">单切片总 SRAM 账本：8KB R-Dir + 1152KB S-Dir + ~12KB MSHR/ALU/SWB FIFO ≈ 1.145 MiB (0 字节数据缓存！)</text>
+</svg>
+<figcaption><b>图 4 · 单个无缓存 NPU M-HA 切片（Slice #12）RTL 级微架构解剖图。</b>请核对最底部的硅片面积账本：整个切片不含一字节通用数据缓存，全部控制表与瞬态流水队列相加仅约 <code>1.145 MiB</code>（16 切片合计仅 <code>~18.3 MiB</code>），却能无阻塞调度 <code>512 GB/s</code> HBM3E 通道与 8 颗计算 Die 的 <code>512 MiB</code> L2 一致性。<span class="badge schem">SCHEMATIC</span></figcaption>
+</figure>
+
+<h3>3. 交互式纯 NPU 协议步进器：追踪 128B 扇区 <code>X (0x0000_1A40_8380)</code> 在无缓存 M-HA 下的六步流转</h3>
+<p>点击下方 <strong>“下一步 ▸”</strong> 按钮，观察当<strong>所有 L2 都在 NPU 计算 Die、Memory Die 严格 0 缓存</strong>时，<code>AI Die 0</code>、<code>AI Die 2</code>、<code>M-HA Slice #12</code> 与 <code>HBM Stack #6</code> 的精确交互状态：</p>
+
+<div class="card">
+  <div>
+    <button class="btn" id="protoNextBtn" onclick="stepProto(1)">下一步 (Next) ▸</button>
+    <button class="btn alt" id="protoResetBtn" onclick="stepProto(0)">重置 (Reset)</button>
+    <span id="protoStepBadge" class="badge schem">Step 0 / 5 · 初始态（全片 L2 未缓存）</span>
+  </div>
+  <div class="step-grid" id="protoCells">
+    <div class="state-cell" id="pc0"><b>NPU AI Die 0 (64MB L2)</b>512B 超行 0x8200: Invalid<br>FixPipe 准备写出扇区 #3</div>
+    <div class="state-cell" id="pc1"><b>NPU AI Die 2 (64MB L2)</b>512B 超行 0x8200: Invalid<br>MTE2 等待读取激活 X</div>
+    <div class="state-cell" id="pc2"><b>无缓存 M-HA Slice #12</b>R-Dir: R_FINE_SDIR<br>S-Dir: Miss · 0MB 数据缓存</div>
+    <div class="state-cell" id="pc3"><b>SWB 队列 &amp; HBM Stack #6</b>SWB: 0/64 占用<br>HBM: 旧值 V0, edir=[00]</div>
+  </div>
+  <div class="stepbox" id="protoLog">[Step 0 · 初始态] 128B 激活扇区 X (PA = 0x0000_1A40_8380) 位于 512B 超行 0x0000_1A40_8200 的 Sector #3，经超行异或哈希 1^0^13 = 12 映射至无缓存 Memory Die 的 M-HA Slice #12。此时 Memory Die 无任何缓存，所有 AI Die 的 L2 也均未缓存该超行。点击“下一步”开始追踪。</div>
+</div>
+
+<h2 id="s9"><span class="no">9</span>重构六：零缓存下的在途归约运算（In-Flight MSHR Combining ALU）</h2>
+<p class="mapline">map: <b>图 4 Stage S3（既然 Memory Die 上 0 MB 缓存，如何照样消灭 8 颗 AI Die 之间的原子/Scatter-Add 乒乓？）</b></p>
+
+<p>在大模型 MoE 动态专家路由（多颗 AI Die 的 SIMT 核并发 <code>atomicAdd</code> 专家 Token 计数）、稀疏 Embedding 梯度归约（<code>index_add_ / Scatter-Add</code>）以及跨 Die 任务栅栏计数中，8 颗 AI Die 会同时向同一个全局内存地址 <code>Z</code> 砸入成百上千次原子累加。</p>
+<p>此时面临一个灵魂拷问：<strong>既然我们严格禁止在 Memory Die 上放 SLC 缓存，是不是就只能退回“让 128B 缓存扇区在 8 颗 AI Die 的本地 L2 之间来回抢独占权（L2 RFO Ping-Pong）”的老路？</strong></p>
+<p><strong>完全不需要！</strong>在无缓存 M-HA 中，我们利用<strong>HBM 本身长达 <code>68 ns</code> 的物理读取延迟窗口</strong>，在 MSHR 旁挂接一组总容量仅 <strong><code>4 KiB</code>（每切片 <code>32 项 × 128 B</code>）的瞬态在途合并寄存器（In-Flight Combining Registers + Vector FP32/BF16/INT32 ALU）</strong>——它不是缓存（事务一排空立即写回 HBM 并清零释放，不跨事务驻留任何历史数据），却能爆发出惊人的合并吞吐：</p>
+
+<figure class="fig">
+<svg viewBox="0 0 1080 265" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="计算侧L2独占乒乓与无缓存M-HA在途MSHR窗口合并归约时序对比图">
+  <!-- 上轨：计算侧 L2 RFO 乒乓 -->
+  <rect x="14" y="14" width="1052" height="106" rx="9" fill="var(--svg-panel)" stroke="var(--acc2-bd)"/>
+  <text x="28" y="37" fill="var(--acc2)" font-size="12.4" font-weight="700" font-family="monospace">传统计算侧 L2 RFO 乒乓：每次累加都必须把 128B 扇区跨 Die 抢进本地 L2 (91.5 ns/次 → 1,024 次耗时 93.70 µs)</text>
+  <rect x="28" y="50" width="242" height="52" rx="6" fill="var(--acc2-bg)" stroke="var(--acc2)"/>
+  <text x="38" y="71" fill="var(--acc2)" font-size="10.8" font-weight="700">Op#1: AI0 L2 抢独占权</text>
+  <text x="38" y="89" fill="var(--svg-ink)" font-size="10.2">跨网搬运 128B (91.5 ns)</text>
+
+  <rect x="284" y="50" width="242" height="52" rx="6" fill="var(--acc2-bg)" stroke="var(--acc2)"/>
+  <text x="294" y="71" fill="var(--acc2)" font-size="10.8" font-weight="700">Op#2: AI3 嗅探剥夺 AI0 L2</text>
+  <text x="294" y="89" fill="var(--svg-ink)" font-size="10.2">128B 再次跨 Die 搬运 (+91.5 ns)</text>
+
+  <rect x="540" y="50" width="242" height="52" rx="6" fill="var(--acc2-bg)" stroke="var(--acc2)"/>
+  <text x="550" y="71" fill="var(--acc2)" font-size="10.8" font-weight="700">Op#3: AI6 嗅探剥夺 AI3 L2</text>
+  <text x="550" y="89" fill="var(--svg-ink)" font-size="10.2">128B 再次跨 Die 搬运 (+91.5 ns)</text>
+
+  <text x="798" y="80" fill="var(--acc2)" font-size="11.8" font-weight="700">… 1,024 次共搬运 128 KiB!</text>
+
+  <!-- 下轨：无缓存 M-HA 在途窗口合并 -->
+  <rect x="14" y="136" width="1052" height="115" rx="9" fill="var(--svg-panel-hi)" stroke="var(--acc1-bd)"/>
+  <text x="28" y="159" fill="var(--acc1)" font-size="12.4" font-weight="700" font-family="monospace">无缓存 M-HA 在途 MSHR 归约 ALU：借 68 ns HBM 读等待窗每拍实时合并 Δ (1,024 次仅 1.126 µs · 83.21× · 0 持久缓存!)</text>
+
+  <rect x="28" y="174" width="268" height="60" rx="6" fill="var(--acc1-bg)" stroke="var(--acc1)"/>
+  <text x="38" y="195" fill="var(--acc1)" font-size="10.8" font-weight="700">Wave 1: 首笔触发 HBM 读 V0 (68 ns)</text>
+  <text x="38" y="213" fill="var(--svg-ink)" font-size="10.1">等待期间到达的 68 笔 Δ₁..Δ₆₈ 在 MSHR</text>
+  <text x="38" y="227" fill="var(--ok)" font-size="9.9" font-weight="700">瞬态累加器中单拍合并为 ΣΔ (零 HBM 请求!)</text>
+
+  <rect x="310" y="174" width="206" height="60" rx="6" fill="var(--ok-bg)" stroke="var(--ok)"/>
+  <text x="320" y="195" fill="var(--ok)" font-size="10.8" font-weight="700">V0 抵达 → 单拍算 V0+ΣΔ</text>
+  <text x="320" y="213" fill="var(--svg-ink)" font-size="10.1">立即排入 HBM 写突发提交</text>
+  <text x="320" y="227" fill="var(--svg-mut)" font-size="9.9">同时双缓冲槽无缝接棒 Wave 2</text>
+
+  <rect x="530" y="174" width="518" height="60" rx="6" fill="var(--acc3-bg)" stroke="var(--acc3)"/>
+  <text x="544" y="197" fill="var(--acc3)" font-size="11.4" font-weight="700">1,024 次并发 Scatter-Add 仅汇成 16 次 HBM 写突发，总耗时 1.126 µs!</text>
+  <text x="544" y="217" fill="var(--svg-ink)" font-size="10.4">比计算中心 L2 乒乓快 83.21 倍，比无 ALU 的 DCT 乒乓 (52.22 µs) 快 46.38 倍；</text>
+  <text x="544" y="230" fill="var(--acc1)" font-size="10.1" font-weight="700">队列排空后瞬态槽清零释放 → 严格遵守 Memory Die 0 MB Cache 架构红线！</text>
+</svg>
+<figcaption><b>图 5 · 零缓存前提下的 MSHR 在途窗口合并归约（In-Flight Request Combining）。</b>HBM 颗粒越慢（68 ns 窗口），在途等待期间能顺便吸纳合并的并发原子请求反而越多！用每切片仅 4 KiB 的流水线暂存器，换取了超越缓存驻留方案的归约效率。<span class="badge schem">SCHEMATIC</span></figcaption>
+</figure>
+
+<h2 id="s10"><span class="no">10</span>重构七：无 SLC 兜底下的“脏嗅探写回死锁”定理、SWB 信用与 6-VC</h2>
+<p class="mapline">map: <b>图 4 Stage S0/S3（内存侧 0 缓存独有的致命硬件死锁陷阱及其形式化破局）</b></p>
+
+<h3>1. 独门死锁警示：为什么“内存侧无缓存”会引入全新的写回死锁环？</h3>
+<p>在传统带大容量内存侧 SLC 的架构里，当 HA 向计算 Die 发反向嗅探踢出一条脏行时，吐回来的脏数据总能先塞进 SLC 缓存行里，不会立刻卡在 HBM 写端口上。<strong>但在我们的“内存侧 0 缓存”架构中，这条退路被彻底切断了！</strong></p>
+<p>请推导以下必现的硅片级死锁链条：</p>
+<ol>
+  <li>假设 <code>M-HA Slice #12</code> 的 HBM 写队列当前已满（正在忙于排空一批 <code>MTE3 NCA</code> 大块写直达数据）；</li>
+  <li>此时 <code>M-HA</code> 为了处理一笔新请求（或 <code>S-Dir</code> 集合替换），向 <code>AI Die 0</code> 发出了一笔反向失效嗅探 <code>SnpCleanInvalid</code>；</li>
+  <li><code>AI Die 0</code> 查本地 L2 发现该 <code>128 B</code> 扇区处于 <code>Unique-Dirty</code> 态，于是连同 <code>128 B</code> 脏数据经响应通道吐回给 <code>M-HA</code>；</li>
+  <li><strong>死锁爆发：</strong>因为 Memory Die 上<strong>没有任何缓存可收留这 128B 脏数据</strong>，它唯一能去的地方就是 HBM 写队列；但 HBM 写队列已满，阻塞了入站嗅探响应通道 <code>VC_SRSP</code>；而后续本可以帮 HBM 解锁的其他嗅探确认包全被堵在 <code>VC_SRSP</code> 后面，同时 <code>AI Die 0</code> 的 L2 嗅探端口也被反压锁死——<strong>全芯片死锁！</strong></li>
+</ol>
+
+<h3>2. 破局铁律：<code>SWB</code> 写回缓冲信用预锁（Pre-Reserved Writeback Credit） + 6-VC 偏序隔离</h3>
+<p>要在保持 0 缓存的同时从根源上消灭该死锁，M-HA 必须在硬件 RTL 中硬化两条铁律：</p>
+<ul>
+  <li><strong>铁律一（脏嗅探发射前的 <code>SWB</code> 预锁留）：</strong>每个 M-HA 切片配备一个 <code>64 × 128 B = 8.0 KiB</code> 的高速流式写回 FIFO（<code>SWB</code>, Streaming Writeback Buffer——纯瞬态写合并队列，非可读缓存，且在 HBM 控制器调度中享有高于普通 <code>VC0</code> 新写请求的<strong>紧急排空权 High-Watermark Drain Priority</strong>）。凡是针对 <code>S-Dir</code> 中状态为 <code>Unique-Dirty</code>（或 <code>Unique-Clean</code> 可能静默转脏）扇区发射反向嗅探前，M-HA <strong>必须在 S0/S2 阶段预先锁留 1 个专属 <code>SWB</code> 空槽信用</strong>！若 <code>SWB</code> 64 槽暂满，该嗅探暂停在 MSHR 内等待 <code>SWB</code> 排空进 HBM，<strong>确保一旦嗅探发出，吐回的 128B 脏数据 100% 拥有保底落脚槽，令 <code>VC2 (SnpRspData)</code> 成为绝对无阻塞的终极汇点（Guaranteed Sink）！</strong></li>
+  <li><strong>铁律二（6 虚通道单向依赖无环图）：</strong>计算 Die 与 Memory Die 之间的物理链路严格划分为 6 条独立信用管理的虚通道，消费优先级满足严格偏序：</li>
+</ul>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr>
+      <th>虚拟通道</th>
+      <th>方向</th>
+      <th>承载的纯 NPU 报文</th>
+      <th>无死锁资源保证 <span class="badge paper">AMBA CHI</span></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>VC0 · REQ</code></td>
+      <td>AI Die → M-HA</td>
+      <td><code>MTE Read/Write (NCA/Alloc) / SIMT Req / CMO</code></td>
+      <td>受 M-HA 空闲 MSHR 信用门控；低优先级，绝不阻塞嗅探通道</td>
+    </tr>
+    <tr>
+      <td><code>VC1 · SNP</code></td>
+      <td>M-HA → AI Die L2</td>
+      <td><code>SnpSharedFwd (DCT) / SnpCleanInvalid / SnpMakeInvalid</code></td>
+      <td>凡可能携脏返回的嗅探，发射前已在 M-HA 锁好 1 个 <code>SWB</code> 128B 槽位</td>
+    </tr>
+    <tr>
+      <td><code>VC2 · SRSP_WB</code></td>
+      <td>AI Die L2 → M-HA</td>
+      <td><code>SnpResp_I / SnpRespData (128B 脏写回直入预留 SWB)</code></td>
+      <td>最高优先级吸收！因槽位已预锁，到达当拍必被 M-HA 消费，零反压</td>
+    </tr>
+    <tr>
+      <td><code>VC3 · COMP_ACK</code></td>
+      <td>双向控制完成包</td>
+      <td><code>DBIDResp / Comp / CompAck / CMO_Done</code></td>
+      <td>纯短控制包，独立小缓冲，解除 MSHR PoS 同地址冲突挂链</td>
+    </tr>
+    <tr>
+      <td><code>VC4 · WR_DAT</code></td>
+      <td>AI Die → M-HA</td>
+      <td><code>MTE3 NonCopyBackWrData (NCA) / L2 Evict CopyBack</code></td>
+      <td>M-HA 分配好 HBM 写队列 <code>DBID</code> 后才准许 AI Die 发送 128B/512B 数据拍</td>
+    </tr>
+    <tr>
+      <td><code>VC5 · RD_DCT_DAT</code></td>
+      <td>M-HA / 脏主 L2 → 请求 Die</td>
+      <td><code>HBM CompData (切通) / Peer L2 DCT FwdData (128B)</code></td>
+      <td>请求方 AI Die 在发 <code>VC0</code> 前已在本地 <code>MTE ROB / L2 Fill</code> 锁好 <code>SinkSlotID</code>，直达落槽</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<h3>3. 交互式纯 NPU 负载对比台：切换四大 NPU 典型算子检验无缓存 M-HA 收益</h3>
+<div class="card">
+  <div id="wkTabs">
+    <button class="btn tab active" onclick="selectWorkload(0)">算子 A · Decode 全片权重/KV 流 (NCA)</button>
+    <button class="btn tab" onclick="selectWorkload(1)">算子 B · 跨 Die 融合算子激活移交 (L2 DCT)</button>
+    <button class="btn tab" onclick="selectWorkload(2)">算子 C · MoE 8-Die 稀疏 Scatter-Add</button>
+    <button class="btn tab" onclick="selectWorkload(3)">算子 D · 片内高复用 FlashAttention Tile</button>
+  </div>
+  <div class="step-grid" id="wkMetrics">
+    <div class="state-cell ok" id="wm0"><b>可持续有效 HBM 带宽</b>C-HA: 2.34 TB/s (28.6%)<br>M-HA: 8.19 TB/s (3.50×!)</div>
+    <div class="state-cell ok" id="wm1"><b>单笔访存空载延迟</b>C-HA: 均 122.3 / 远 148.5ns<br>M-HA NCA 快道: 89.0 ns</div>
+    <div class="state-cell ok" id="wm2"><b>S-Dir 目录污染与驱逐</b>C-HA: 穿透宿主 Die NoC<br>M-HA: 0 分配 (R-Dir 拦截)</div>
+    <div class="state-cell ok" id="wm3"><b>Memory Die 缓存开销</b>0 MiB 数据缓存!<br>纯目录仅 18.13 MiB</div>
+  </div>
+  <div class="stepbox" id="wkDesc">[算子 A · LLM Decode 大规模只读权重与历史 KV 流式拉取（MTE2 Hint = Non-Allocate）] 权重与长上下文 KV 均匀条带化在 8 颗 HBM3E 上。传统计算中心架构受限于计算 Die 海岸线分裂后的跨 Die 二分带宽 (B_D/r = 2.048/0.875 = 2.34 TB/s)，71% 的 HBM 带宽无法送达算力核；无缓存内存中心释放 100% 海岸线直连底座，配合 128KB R-Dir 1ns 快道，以 89.0 ns 恒定延迟吃满 8.192 TB/s，且零污染计算侧 512MB L2。</div>
+</div>
+
+<h2 id="s11"><span class="no">11</span>焦点专题：以内存为中心架构下的 UMA vs. NUMA 量化建模与综合结论</h2>
+<p class="mapline">map: <b>回应 Issue #2 核心架构抉择：在无缓存 HBM 内存中心底座之上，究竟该做全局 UMA、象限亲和 NUMA，还是段级可编程混合？</b></p>
+
+<p>一个极易被忽视的物理事实是：<strong>即使芯片架构已经改为“以 Memory 为中心”（所有 HBM 控制器与 M-HA 全部下沉至内存中心底座，计算 Die 彻底无状态化），“UMA 还是 NUMA”的抉择依然没有消失，而是转移到了内存中心底座内部！</strong></p>
+<p>原因在于硅片几何尺寸与光刻极限（Reticle Limit）：承载 8 颗 AI Die 与 8 颗 HBM3E 堆栈的内存中心底座面积高达 <code>700 ~ 850 mm<sup>2</sup></code>（或由 2~4 颗 Memory-Hub Die 桥接拼合而成）。在物理版图上，<code>AI Die 0</code> 垂直向下访问正下方仅 <code>~2 mm</code> 走线的近邻 <code>M-HA Slice #0..1</code>（空载 <code>96.5 ns</code>，NCA <code>84.0 ns</code>，底座导线能耗仅 <code>0.45 pJ/bit</code>），与横跨 <code>~28 mm</code> 底座全局交叉开关（4 级流水 NoC / 跨底座桥）访问对角线远端 <code>M-HA Slice #14..15</code>（空载 <code>114.5 ns</code>，NCA <code>102.0 ns</code>，导线与交换能耗达 <code>2.05 pJ/bit</code>），在<strong>物理延迟、底座交叉开关二分带宽消耗（<code>B<sub>Xbar</sub></code>）以及动态互连功耗</strong>上存在显著落差！</p>
+
+<h3>1. 内存中心之上的三种编址与 M-HA 组织范式</h3>
+<ul>
+  <li><strong>范式 A · 内存中心全局 UMA（<code>MC-UMA / NPS1</code>）：</strong>所有物理地址按 <code>512 B</code> 超行异或哈希均匀打散到全底座全部 <code>16</code> 个 M-HA 切片（8 颗 HBM3E）。全芯片呈现完全对称的单一内存池，跨象限流量比例固定为 <code>r<sub>xbar</sub> = 75%</code>（4 象限口径）至 <code>87.5%</code>（8 域口径）。</li>
+  <li><strong>范式 B · 内存中心象限亲和 NUMA（<code>MC-NUMA / NPS4 或 NPS8</code>）：</strong>将底座按物理几何划分为 4 个象限（<code>NPS4</code>：每象限 2 颗 AI Die 正对下方 4 个 M-HA 切片 + 2 颗 HBM3E = <code>32 GiB / 2,048 GB/s</code>）或 8 个垂直域（<code>NPS8</code>：1 颗 AI Die 正对 2 个 M-HA + 1 颗 HBM3E = <code>16 GiB / 1,024 GB/s</code>），由高位地址 <code>PA[36:35]</code> 选定归属象限，象限内做 <code>512 B</code> 交织。<strong>注意它与旧时代“计算中心 NUMA”的本质区别：即使发生跨象限远端访问，流量也只在底层 Memory Die 骨干网内穿行，100% 不踏入上方兄弟 AI Die 的内部计算网与本地 L2！</strong></li>
+  <li><strong>范式 C · 页表 / <code>R-Dir</code> 段级可编程混合架构（<code>Hybrid Region-Elastic UMA/NUMA</code>）：</strong>同一套 M-HA 硬件在计算 Die 出口地址映射器与 M-HA <code>128 KiB R-Dir</code>（按 <code>2 MiB</code> 段）中提供 2-bit <code>InterleavePolicy</code>——共享权重与热门专家页配为 <code>16-Slice Global UMA</code>，算子私有激活与本地分片 KV 页配为 <code>2/4-Slice Local NUMA</code>。</li>
+</ul>
+
+<figure class="fig">
+<svg viewBox="0 0 1080 335" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="以内存为中心NPU底座上MC-UMA与MC-NUMA及可编程混合架构的流量与功耗对比图">
+  <!-- 面板 1: MC-UMA -->
+  <rect x="14" y="14" width="338" height="307" rx="10" fill="var(--svg-panel)" stroke="var(--acc4)" stroke-width="1.6"/>
+  <text x="26" y="38" fill="var(--acc4)" font-size="12.2" font-weight="700" font-family="monospace">1 · MC-UMA (NPS1 全局 16 切片条带)</text>
+  <rect x="28" y="52" width="144" height="38" rx="5" fill="var(--acc4-bg)" stroke="var(--acc4)"/>
+  <text x="42" y="75" fill="var(--svg-ink)" font-size="10.8" font-weight="600">象限0: AI Die 0,1</text>
+  <rect x="194" y="52" width="144" height="38" rx="5" fill="var(--acc4-bg)" stroke="var(--acc4)"/>
+  <text x="208" y="75" fill="var(--svg-ink)" font-size="10.8" font-weight="600">象限3: AI Die 6,7</text>
+
+  <line x1="95" y1="90" x2="260" y2="164" stroke="var(--acc2)" stroke-width="1.8" stroke-dasharray="4,2"/>
+  <line x1="260" y1="90" x2="95" y2="164" stroke="var(--acc2)" stroke-width="1.8" stroke-dasharray="4,2"/>
+  <line x1="95" y1="90" x2="95" y2="164" stroke="var(--acc4)" stroke-width="1.8"/>
+  <line x1="266" y1="90" x2="266" y2="164" stroke="var(--acc4)" stroke-width="1.8"/>
+
+  <rect x="28" y="106" width="310" height="44" rx="6" fill="var(--acc2-bg)" stroke="var(--acc2)"/>
+  <text x="38" y="125" fill="var(--acc2)" font-size="10.5" font-weight="700">底座全局 Xbar: 75% 流量横跨 28mm 长线!</text>
+  <text x="38" y="141" fill="var(--svg-ink)" font-size="10">满载互连动态功耗 108.1 W · 要求无阻塞全带宽 Xbar</text>
+
+  <rect x="28" y="164" width="144" height="40" rx="5" fill="var(--svg-box)" stroke="var(--acc1)"/>
+  <text x="36" y="188" fill="var(--acc1)" font-size="10.4" font-weight="700">M-HA 0..3 + HBM0,1</text>
+  <rect x="194" y="164" width="144" height="40" rx="5" fill="var(--svg-box)" stroke="var(--acc1)"/>
+  <text x="200" y="188" fill="var(--acc1)" font-size="10.4" font-weight="700">M-HA 12..15+HBM6,7</text>
+
+  <text x="28" y="228" fill="var(--ok)" font-size="10.6" font-weight="700">✓ 优势：零软件切分；单象限突发可借全片 4TB/s</text>
+  <text x="28" y="248" fill="var(--acc2)" font-size="10.6" font-weight="700">✗ 劣势：若底座桥二分 B_Xbar=4TB/s 则总带宽</text>
+  <text x="28" y="265" fill="var(--acc2)" font-size="10.4">  掉至 5.46 TB/s (66.7%)；长线能耗高、排队全耦合</text>
+  <text x="28" y="298" fill="var(--svg-mut)" font-size="10.2" font-family="monospace">空载 110.0 ns (NCA 97.5 ns) · 1.65 pJ/bit</text>
+
+  <!-- 面板 2: MC-NUMA -->
+  <rect x="371" y="14" width="338" height="307" rx="10" fill="var(--svg-panel)" stroke="var(--acc5)" stroke-width="1.6"/>
+  <text x="383" y="38" fill="var(--acc5)" font-size="12.2" font-weight="700" font-family="monospace">2 · MC-NUMA (NPS4 静态象限亲和)</text>
+  <rect x="385" y="52" width="144" height="38" rx="5" fill="var(--acc4-bg)" stroke="var(--acc4)"/>
+  <text x="399" y="75" fill="var(--svg-ink)" font-size="10.8" font-weight="600">象限0: AI Die 0,1</text>
+  <rect x="551" y="52" width="144" height="38" rx="5" fill="var(--acc4-bg)" stroke="var(--acc4)"/>
+  <text x="565" y="75" fill="var(--svg-ink)" font-size="10.8" font-weight="600">象限3: AI Die 6,7</text>
+
+  <line x1="457" y1="90" x2="457" y2="164" stroke="var(--ok)" stroke-width="3.2"/>
+  <line x1="623" y1="90" x2="623" y2="164" stroke="var(--ok)" stroke-width="3.2"/>
+
+  <rect x="385" y="106" width="310" height="44" rx="6" fill="var(--ok-bg)" stroke="var(--ok)"/>
+  <text x="395" y="125" fill="var(--ok)" font-size="10.5" font-weight="700">85%~90% 流量 2mm 垂直直落正下方 M-HA!</text>
+  <text x="395" y="141" fill="var(--svg-ink)" font-size="10">满载互连功耗骤降至 39.98 W (立省 68W 供电!)</text>
+
+  <rect x="385" y="164" width="144" height="40" rx="5" fill="var(--svg-box)" stroke="var(--ok)" stroke-width="1.8"/>
+  <text x="393" y="188" fill="var(--ok)" font-size="10.4" font-weight="700">本地 32GB · 2TB/s</text>
+  <rect x="551" y="164" width="144" height="40" rx="5" fill="var(--svg-box)" stroke="var(--ok)" stroke-width="1.8"/>
+  <text x="559" y="188" fill="var(--ok)" font-size="10.4" font-weight="700">本地 32GB · 2TB/s</text>
+
+  <text x="385" y="228" fill="var(--ok)" font-size="10.6" font-weight="700">✓ 优势：半带宽底座桥即可跑满 8.19 TB/s；低时延</text>
+  <text x="385" y="248" fill="var(--acc2)" font-size="10.6" font-weight="700">✗ 劣势：单域容量锁死 32GB、带宽锁死 2.05 TB/s；</text>
+  <text x="385" y="265" fill="var(--acc2)" font-size="10.4">  MoE 专家倾斜或算子切分失配时吞吐瞬间腰斩</text>
+  <text x="385" y="298" fill="var(--svg-mut)" font-size="10.2" font-family="monospace">空载 98.3 ns (NCA 86.7 ns) · 0.61 pJ/bit</text>
+
+  <!-- 面板 3: 可编程混合最优解 -->
+  <rect x="728" y="14" width="338" height="307" rx="10" fill="var(--svg-panel-hi)" stroke="var(--acc1)" stroke-width="2.2"/>
+  <text x="740" y="38" fill="var(--acc1)" font-size="12.2" font-weight="700" font-family="monospace">3 · 最优解：R-Dir 段级混合 UMA+NUMA</text>
+  <rect x="742" y="52" width="310" height="48" rx="6" fill="var(--svg-box)" stroke="var(--acc1)"/>
+  <text x="752" y="72" fill="var(--acc1)" font-size="10.6" font-weight="700">按 2MiB 页表 / R-Dir 动态标记两类张量：</text>
+  <text x="752" y="90" fill="var(--svg-ink)" font-size="10.1">• 共享权重/热专家 (40%) → 16-Slice Global UMA</text>
+
+  <rect x="742" y="108" width="310" height="48" rx="6" fill="var(--ok-bg)" stroke="var(--ok)"/>
+  <text x="752" y="128" fill="var(--ok)" font-size="10.6" font-weight="700">• 私有激活/本地分片 KV (60%) → Local NUMA</text>
+  <text x="752" y="145" fill="var(--svg-ink)" font-size="10.1">垂直 2mm 落正下方 M-HA + R_DOMAIN_LOCAL 免跨区嗅探</text>
+
+  <rect x="742" y="166" width="310" height="52" rx="6" fill="var(--acc3-bg)" stroke="var(--acc3)"/>
+  <text x="752" y="186" fill="var(--acc3)" font-size="10.6" font-weight="700">综合跨象限率 r_xbar = 30% · 鱼与熊掌兼得：</text>
+  <text x="752" y="205" fill="var(--svg-ink)" font-size="10.1">半二分底座 (B_Xbar=4TB/s) 照样 100% 跑满 8.19TB/s!</text>
+
+  <text x="742" y="238" fill="var(--ok)" font-size="10.6" font-weight="700">✓ 抗倾斜：热门共享专家随时调动全片 8 颗 HBM</text>
+  <text x="742" y="257" fill="var(--ok)" font-size="10.6" font-weight="700">✓ 省功耗：底座互连功耗 60.95 W (比纯UMA省47W)</text>
+  <text x="742" y="276" fill="var(--ok)" font-size="10.6" font-weight="700">✓ 硬件零冗余：仅在地址哈希器加 2-bit 掩码开关</text>
+  <text x="742" y="298" fill="var(--acc1)" font-size="10.2" font-weight="700" font-family="monospace">推荐旗舰架构定型：硬件同构 + 页表按段弹性切换</text>
+</svg>
+<figcaption><b>图 6 · 以内存为中心 NPU 芯片上的 <code>MC-UMA</code>、<code>MC-NUMA</code> 与 <code>R-Dir 段级可编程混合架构</code> 三方对比。</b>数据来自 Python 解析模型：通过在同一套无缓存 M-HA 硬件上开放按 2 MiB 段的交织范围掩码，彻底化解了“全局池化抗倾斜”与“垂直短距低功耗”之间的两难矛盾。<span class="badge schem">MODELING</span></figcaption>
+</figure>
+
+<h3>2. 定量解析建模：带宽包络、排队时延与底座互连功耗对账</h3>
+<p>设全芯片总 HBM 带宽为 <code>B<sub>H</sub> = 8,192 GB/s</code>，内存中心底座跨象限全局交换网的二分带宽预算为 <code>B<sub>Xbar</sub></code>，跨象限流量占比为 <code>r<sub>xbar</sub></code>，近邻垂直路径与远端跨象限路径的单位比特传输能耗分别为 <code>E<sub>near</sub> = 0.45 pJ/bit</code> 与 <code>E<sub>far</sub> = 2.05 pJ/bit</code>。三项核心物理方程如下：</p>
+
+<div class="formula">① 可持续有效带宽上界： B<sub>eff</sub> = min( B<sub>active_HBM</sub>,  B<sub>Xbar</sub> ÷ r<sub>xbar</sub> )
+② 负载 ρ 下的平均往返时延（M/D/1 排队近似）： L(ρ) = (1 − r<sub>xbar</sub>)L<sub>near</sub> + r<sub>xbar</sub>L<sub>far</sub> + τ<sub>s</sub> · ρ ÷ [2(1 − ρ)]
+③ 内存底座内部互连动态功耗： P<sub>fabric</sub> = B<sub>eff</sub> × 8 × [ (1 − r<sub>xbar</sub>)E<sub>near</sub> + r<sub>xbar</sub>E<sub>far</sub> ] × 10<sup>−3</sup> (Watts)</div>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr>
+      <th>内存中心编址模式 &amp; 硬件假设</th>
+      <th>跨象限率 <code>r<sub>xbar</sub></code></th>
+      <th>全片均匀有效带宽 <code>B<sub>eff</sub></code></th>
+      <th>单象限倾斜突发带宽/容量</th>
+      <th>空载 / 6TB/s 负载时延</th>
+      <th>底座互连动态功耗</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><b>MC-UMA (NPS1)</b> · 半二分拼接底座 (<code>B<sub>Xbar</sub>=4 TB/s</code>)</td>
+      <td class="num">75.0%</td>
+      <td class="num"><b>5,461.3 GB/s</b> (66.7%)</td>
+      <td class="num">4,096 GB/s / 128 GiB</td>
+      <td class="num">97.5 ns / <b>已过载饱和</b></td>
+      <td class="num">72.09 W (@5.46TB/s)</td>
+    </tr>
+    <tr>
+      <td><b>MC-UMA (NPS1)</b> · 全无阻塞重型底座 (<code>B<sub>Xbar</sub>=8 TB/s</code>)</td>
+      <td class="num">75.0%</td>
+      <td class="num">8,192.0 GB/s (100%)</td>
+      <td class="num"><b>4,096 GB/s / 128 GiB</b></td>
+      <td class="num">110.0 ns / 143.0 ns</td>
+      <td class="num"><b>108.13 W</b> (长线高耗)</td>
+    </tr>
+    <tr>
+      <td><b>MC-NUMA (NPS4 象限亲和)</b> · 局部率 85%~90%</td>
+      <td class="num">10% ~ 15%</td>
+      <td class="num"><b>8,192.0 GB/s</b> (半二分即可!)</td>
+      <td class="num"><b>仅 2,048 GB/s / 32 GiB</b></td>
+      <td class="num">86.7~98.3 / 119.7~131.3 ns</td>
+      <td class="num"><b>39.98 ~ 45.22 W</b></td>
+    </tr>
+    <tr>
+      <td><b>MC-NUMA (NPS8 单 Die 垂直)</b> · 100% 严格局部</td>
+      <td class="num">0.0%</td>
+      <td class="num">8,192.0 GB/s (100%)</td>
+      <td class="num"><b>仅 1,024 GB/s / 16 GiB</b></td>
+      <td class="num"><b>96.5 ns / 129.5 ns</b></td>
+      <td class="num"><b>29.49 W</b> (理论最低)</td>
+    </tr>
+    <tr>
+      <td><b>★ Hybrid 段级可编程混合</b> (<code>B<sub>Xbar</sub>=4 TB/s</code>, 40%UMA+60%NUMA)</td>
+      <td class="num"><b>30.0%</b></td>
+      <td class="num"><b>8,192.0 GB/s (100%)</b></td>
+      <td class="num"><b>共享区 4,096 GB/s / 128 GiB</b></td>
+      <td class="num"><b>101.9 ns / 134.9 ns</b></td>
+      <td class="num"><b>60.95 W (省 47.2 W)</b></td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<h3>3. UMA vs. NUMA 综合架构结论（Architectural Verdict）</h3>
+<div class="callout">
+  <b>综合定论：以内存为中心的 NPU 芯片，绝不应在硬件上做“纯静态 UMA”或“纯静态硬切分 NUMA”的非此即彼选择，而应采用“物理对称互连 + 页表/<code>R-Dir</code> 按段可编程弹性 UMA/NUMA（Region-Elastic Hybrid）”！</b>
+  <ol>
+    <li><strong>何时必须靠 UMA 能力救命：</strong>大模型全局共享权重、PagedAttention 公共 Prefix KV 缓存池、MoE 热门共享专家（负载极度倾斜，局部 1~2 颗 AI Die 需瞬时吸取全片多颗 HBM 带宽）以及动态随机图/表访问——静态 NUMA 在这些场景下会因单域容量碎片（16/32 GiB 溢出）与单域带宽上限（1~2 TB/s 封顶）严重卡脖子，必须映射为 <strong>16-Slice 全局异或条带 UMA</strong>。</li>
+    <li><strong>何时必须靠 NUMA 亲和能力降本增效：</strong>各 AI Die 算子内部私有的中间激活缓冲区（Workspace）、Data/Expert-Parallel 本地分片专家、各 Die 独立 Decode Batch KV——若盲目打散成全局 UMA，不仅在底座拼接桥二分带宽受限时损失 33% 吞吐，还会白烧 60~78 W 的底座长距离导线功耗并引入跨 Die 排队噪声；将它们在页表与 <code>R-Dir</code> 中标记为 <strong>象限/垂直亲和 NUMA（<code>Local 2/4-Slice Strip + R_DOMAIN_LOCAL</code>）</strong>，既获得 <code>84~96.5 ns</code> 最短垂直延迟，又省去跨象限嗅探与一半底座互连功耗。</li>
+    <li><strong>对 M-HA 硬件实现的落地要求（几乎零面积代价）：</strong>M-HA 切片阵列本身保持 16 切片全对称设计；只需在 AI Die 请求出口的 <code>npu_mha_slice_hash()</code> 中增加由页表属性（<code>PBHA / MemAttr</code>）控制的<strong>交织掩码寄存器</strong>（<code>Mode 00 = 16-Slice Global UMA</code>；<code>Mode 01 = 4-Slice Quadrant NUMA</code>；<code>Mode 10 = 2-Slice Vertical-Die NUMA</code>），并让 M-HA 的 <code>128 KiB R-Dir</code> 对 <code>Local-NUMA</code> 段自动免除跨象限一致性广播。编译器未做亲和调优时默认走 <code>Global UMA</code> 保底高易用性，性能关键算子按 Tensor 声明亲和即刻兑现极致能效！</li>
+  </ol>
+</div>
+
+<h2 id="s12"><span class="no">12</span>纯 NPU 无缓存内存中心封装形态演进路线</h2>
+<p class="mapline">map: <b>从双/四 AI Die 平面互连 → 2.5D 无缓存 Memory-Hub Die → 3D 无缓存直通底座 / HBM4 Logic Base Die</b></p>
+
+<p>“内存中心侧不放任何数据缓存、所有 L2 留在 NPU 计算 Die”不仅在一致性语义上极为干净，更在<strong>芯片制造良率、成本与热设计</strong>上拥有巨大优势——因为去除了动辄数百 MB 的底座 SLC 数据 SRAM 后，Memory Die 的面积大幅缩小、功耗极低、不存在底座热点烤炙上方计算 Die 的热耦合隐患！其工程落地可分三步演进：</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr>
+      <th>演进代际</th>
+      <th>物理封装拓扑</th>
+      <th>无缓存 M-HA 落位与面积特征</th>
+      <th>核心工程收益 <span class="badge schem">ROADMAP</span></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><b>第一代 · 2.5D 中央无缓存枢纽</b><br><code>Central Memory-Hub Die</code></td>
+      <td>CoWoS / 硅桥中介层中央放置 1~2 颗成熟 6nm/7nm <strong>无缓存 Memory-Hub Die</strong>，外围挂载 HBM3E 与 4~8 颗 3nm 纯计算 AI Die</td>
+      <td>Hub Die 仅含 <code>16× M-HA 纯目录 (~18.3 MiB)</code> + 高基数无阻塞 Xbar + HBMC；无大容量数据 SRAM，裸片极紧凑、良率接近 99%</td>
+      <td>AI Die 彻底剥离 HBM PHY，算力晶圆与内存形态（如 PR 大容量版 vs DT 高带宽版）实现<strong>零重流片自由混搭</strong>，空载 UMA 延迟 <code>107.5 ns</code></td>
+    </tr>
+    <tr>
+      <td><b>第二代 · 3D 极简直通底座</b><br><code>3D Cacheless Active Base Die</code></td>
+      <td>AI Die 通过微凸块或混合键合垂直叠在无缓存 Base Die 上（<code>1.5 ns</code> 垂直互连），四周 TSV 直驱 HBM3E/HBM4</td>
+      <td>因为 Base Die <strong>0 MB 数据缓存</strong>，发热密度远低于带大 SLC 的底座，完美避开 3D 堆叠最头疼的双层热阻叠加瓶颈！</td>
+      <td>全芯片 <code>8.192+ TB/s</code> 满血对称真 UMA（<code>101.5 ns</code> / NCA <code>89.0 ns</code>），跨 Die L2 <code>DCT</code> 压至 <code>51.0 ns</code></td>
+    </tr>
+    <tr>
+      <td><b>第三代 · HBM4 逻辑底座原生内嵌</b><br><code>HBM4 Custom Logic Base Die</code></td>
+      <td>直接利用 HBM4 标准底部开放定制的 Logic Base Die，将每个 <code>M-HA 切片 (仅 ~1.15 MiB SRAM) + 在途归约 ALU</code> 烧进每颗 HBM4 堆栈底座！</td>
+      <td>正因为<strong>不带庞大 SLC 缓存</strong>（仅 <code>~1.15 MiB/切片</code>），M-HA 才能塞进寸土寸金的 HBM4 底部逻辑裸片面积预算内！</td>
+      <td>每颗 HBM4 堆栈直接对外暴露标准一致性内存端口，多 AI Die 通过无源高密互连直连 HBM4 阵列，实现极致的“内存即主代理”</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<div class="callout">
+  <b>关键工程洞察：</b>注意上面第三代路线揭示的一个极深层因果——<strong>恰恰因为坚持了“内存中心部分不涉及缓存，所有缓存留在 NPU 计算 Die 上”</strong>，单个 M-HA 切片的存储开销才能压缩到仅 <code>~1.15 MiB</code>，从而具备了未来直接嵌进 <strong>HBM4 堆栈底部定制 Logic Base Die</strong> 的物理可行性！如果内存侧背着几百 MB 的 SLC，根本不可能塞进 HBM4 的底座尺寸里。
+</div>
+
+<h2 id="s13"><span class="no">13</span>常见设计误区与微架构红线（Fallacies &amp; Pitfalls）</h2>
+<p class="mapline">map: <b>纯 NPU 无缓存 M-HA 架构评审六大避坑清单</b></p>
+
+<div class="two-col">
+  <div class="card">
+    <h4>红线 1：“既然 Memory Die 没缓存，就不需要 DCT，脏行先写回 HBM 再读就行”</h4>
+    <p><strong>后果：</strong>跨 AI Die 融合算子通过 L2 传递中间激活时，每次共享都会演变成“写 HBM + 读写翻转 + 读 HBM”的 <code>94.5 ns</code> 折返灾难，白白吃掉双倍 HBM 带宽。无缓存底座<strong>必须</strong>支持经 Xbar 切通的 L2↔L2 <code>DCT</code>（<code>51.0 ns</code>）。</p>
+  </div>
+  <div class="card">
+    <h4>红线 2：“照搬 CPU 的 64B 行粒度在 Memory Die 上建目录”</h4>
+    <p><strong>后果：</strong>既违背 NPU 计算侧 L2 <code>512B 超行 / 4×128B 扇区</code> 的真实硬件几何，又让纯目录面积膨胀 <code>4.67×</code>（从 <code>18.0 MiB</code> 暴涨到 <code>84.0 MiB</code>），且导致一次 512B MTE 突发需要查 8 次目录。</p>
+  </div>
+  <div class="card">
+    <h4>红线 3：“发反向失效嗅探前不预锁 HBM 写回 FIFO (SWB) 槽位”</h4>
+    <p><strong>后果：</strong>硅片必现死锁！因为底座无 SLC 替你兜底暂存被踢出来的 128B 脏扇区，一旦 HBM 写队列满而嗅探返回了脏数据，<code>VC2 (SnpRspData)</code> 当场堵死引发全网循环等待。</p>
+  </div>
+  <div class="card">
+    <h4>红线 4：“在无缓存 M-HA 内部做大块 MTE 数据的乱序保序重组 (ROB)”</h4>
+    <p><strong>后果：</strong>为了重排 <code>25,600</code> 笔在途 128B 请求，M-HA 会被迫长出数以十 MB 计的多端口数据暂存 SRAM，违背内存侧无缓存原则。保序落槽必须由请求方 AI Die 的 <code>MTE / L2 Fill Buffer</code> 按 <code>SinkSlotID</code> 完成。</p>
+  </div>
+  <div class="card">
+    <h4>红线 5：“忽略 L2 Hint (NCA)，把流式只读权重也登记进 S-Dir”</h4>
+    <p><strong>后果：</strong>几十 GB 的模型权重流过时虽然不进计算 Die L2，若在 M-HA 盲目分配 <code>S-Dir</code>，会把计算 Die L2 中真正驻留的跨 Die 共享热激活目录项全部冲刷出去。<code>128 KiB R-Dir + NCA</code> 旁路是零污染关键。</p>
+  </div>
+  <div class="card">
+    <h4>红线 6：“以为没有内存侧 Cache 就无法在内存中心做原子/归约加速”</h4>
+    <p><strong>后果：</strong>错失 <code>83×</code> 的 MoE <code>Scatter-Add</code> 加速红利。近存归约不需要持久缓存，只需利用 HBM <code>68 ns</code> 读等待窗在 MSHR 的 <code>4 KiB</code> 瞬态在途累加器中实时合并同地址增量，排空即刷回释放。</p>
+  </div>
+</div>
+
+<h2 id="s14"><span class="no">14</span>总结、参考文献与自测题解答</h2>
+<p class="mapline">map: <b>全文收束 · 纯 NPU 无缓存 M-HA 七大设计要点 · 源码与文献索引</b></p>
+
+<h3>核心结论汇总（Executive Summary）</h3>
+<p>在<strong>纯多计算 Die NPU 架构、且严格规定“内存中心部分无任何数据缓存（0 MB Cache）、所有硬件缓存（L2）均在 NPU 计算 Die 上”</strong>的前提下，从计算中心转向以内存为中心，Home Agent 的设计范式发生彻底重构：</p>
+<ol>
+  <li><strong>职责定位重塑：</strong><code>M-HA</code> 从“同片绑定 L2 数据体的本地看门人”变为<strong>“跨 Die 空间分离的纯控制面目录仲裁器 + 无状态切通交换中枢 + HBM 序列发生器”</strong>；单切片总 SRAM 仅需 <code>~1.145 MiB</code>，为计算 Die 腾出 100% 海岸线，将均匀条带化有效 UMA 带宽从 <code>2.34 TB/s (28.6%)</code> 解放至满血 <strong><code>8.192 TB/s (100%)</code></strong>。</li>
+  <li><strong>NPU 原生双粒度纯目录：</strong>前端 <code>128 KiB</code> 的 <code>2 MiB Tile R-Dir</code> 单拍放行 90% 流式/只读/单 Die 私有大张量；后端 <code>18.0 MiB</code> 的 <code>512B 超行 + 4×128B 扇区 S-Dir</code>（配合 HBM 侧带 <code>edir</code> 无损下溢）精准追踪全芯片 <code>512 MiB</code> 计算侧 L2，比 64B 建表省 <code>78.6%</code> 面积且零驱逐反向失效。</li>
+  <li><strong>L2↔L2 <code>DCT</code> 切通直传：</strong>在底座 0 缓存约束下，靠 M-HA 引导持有脏扇区的计算 Die L2 经底座交叉开关直接切通转发给消费者计算 Die L2（<code>51.0 ns</code>）并支持脏主权平滑移交，彻底杜绝 <code>94.5 ns</code> 的“HBM 落盘折返”与双倍 HBM 带宽浪费。</li>
+  <li><strong>软件显式语义硬件直通：</strong>原生识别 <code>MTE Hint = NCA</code> 走 1ns <code>R-Dir</code> 旁路直灌 HBM（读延迟压至 <code>89.0 ns</code>）；将 <code>SDMA 范围 CMO</code> 转化为按掩码精准单播，并将 <code>CMO Prefetch</code> 实现为向目标计算 Die L2 的 <code>Target-Stash</code> 定向投送。</li>
+  <li><strong>深 MSHR 无状态切通 + 请求侧 ROB + 在途瞬态归约 + SWB 预锁防死锁：</strong>每切片 <code>1,024</code> 项无数据 MSHR 撑满 128B 扇区高 BDP，数据重排严格留在计算 Die <code>MTE/L2</code>；借 <code>68 ns</code> HBM 读等待窗在途合并 <code>AtomicAdd / Scatter-Add</code>（提速 <code>83.21×</code>）；发射脏嗅探前强制预锁 <code>8 KiB SWB</code> 写回 FIFO 信用，配合 6-VC 偏序彻底根除无缓存底座的写回死锁。</li>
+</ol>
+
+<h3>参考文献与本地实证来源（References）</h3>
+<ol class="bib">
+  <li><b>[SRC-1]</b> 本地 CANN 8.5 平台架构实测剖析，<code>docs/ascend/ascend_910c_microarchitecture.md</code> — DaVinci 分离式 Cube (<code>AIC</code>, L1/L0A/L0B/L0C/FixPipe) 与 Vector (<code>AIV</code>, UB)、<code>MTE1/2/3</code> 搬运流水线及片上共享 L2 Cache 存储层级结构。</li>
+  <li><b>[SRC-2]</b> 本地多 AI Die NPU 统一内存建模，<code>docs/npu-uma-multidie-short.html</code> &amp; <code>docs/_npu_uma_multidie_build/golden.py</code> — 四资源时间下界与有效带宽上界公式 <code>B_bound = min(B_H, B_D/r, N·s/L̄)</code>、128 B 事务粒度下 <code>25,000+</code> 在途请求 BDP 推导及远端缓存与 HBM 独立建账准则。</li>
+  <li><b>[PAPER-1]</b> 华为《昇腾超节点架构及下一代芯片技术白皮书》及本地精读笔记 <code>docs/ascend-950-new-features.html</code> (§2, §10–14) — 多 AI Die 统一编址、硬件维护跨 Die L2 一致性、<code>512 B 缓存行 = 4 × 128 B Sector Cache</code>、高位异或交织、<code>L2 Hint (NCA)</code>、<code>SDMA CMO</code> 四操作与 <code>STARS 2.0</code> 硬件调度实证。</li>
+  <li><b>[PAPER-2]</b> ARM Limited, <i>AMBA 5 CHI Architecture Specification</i> — <code>HN-F</code> 纯目录Snoop Filter（无内嵌 SLC 形态）、Direct Cache Transfer (<code>DCT</code> / <code>SnpSharedFwd</code> / <code>PassDirty</code> 脏主权迁移)、WriteUniqueFull 免读覆写与多虚通道无死锁信用规范。</li>
+  <li><b>[PAPER-3]</b> Arunkumar et al., <i>"MCM-GPU: Multi-Chip-Module GPUs for Continued Performance Scalability,"</i> <b>ISCA 2017</b> &amp; Shao et al., <i>"Simba: Scaling Deep-Learning Inference with Multi-Chip-Module-Based Architecture,"</i> <b>MICRO 2019</b> — 多计算芯粒加速器中跨芯粒二分带宽瓶颈、计算侧缓存亲和性与通信距离敏感性分析。</li>
+  <li><b>[PAPER-4]</b> Daniel Sanchez and Christos Kozyrakis, <i>"SCD: A Scalable Coherence Directory with Flexible Sharer Set Encoding,"</i> <b>HPCA 2012</b> &amp; Zebchuk et al., <i>"A Framework for Coarse-Grain Optimizations in the On-Chip Memory Hierarchy,"</i> <b>MICRO 2008</b> — 区域级粗粒度目录（Region Coherence Table / <code>R-Dir</code>）过滤大块流式与单核私有访问、削减细粒度目录面积与功耗的经典机制。</li>
+</ol>
+
+<h3>自测思考题参考解答（Self-Check Answers）</h3>
+<div class="card">
+  <p><b>自测思考题 3.1 解答：</b></p>
+  <p><b>① 诚实的单点延迟账：</b>对于传统计算中心 8-Die 架构下那 <code>12.5%</code> 恰好落在“本计算 Die 自挂本地 HBM”上的可缓存 L2 未命中读请求，传统路径不出计算 Die（<code>91.5 ns</code>），而无缓存内存中心架构下所有 L2 未命中都需跨越一次 <code>AI Die ↔ Memory Die</code> 垂直连接（3D 下为 <code>101.5 ns</code>，慢了 <code>10.0 ns</code>；若带 <code>NCA</code> Hint 跳过本地 L2 查找并走 <code>R-Dir</code> 快道则为 <code>89.0 ns</code>，反快 <code>2.5 ns</code>）。</p>
+  <p><b>② 为什么真实 NPU 大算子整体性能反而碾压式胜出：</b>首先，全部 <code>512 MiB L2</code> 依然在计算 Die 本地，高复用的近端 L2 命中保持 <strong><code>14.0 ns</code> 零退化</strong>；其次，NPU 大张量算子遵循木桶效应（由最慢分片与聚合供给率决定 Barrier 时间），传统架构下其余 <strong><code>87.5%</code> 的远端访问</strong>不仅延迟高达 <code>122~148.5 ns</code>，更把全芯片可持续带宽死死卡在 <code>B_D/r = 2.34 TB/s</code>（浪费 71% HBM 带宽）并干扰过境 Die 的内部算子；无缓存内存中心用 12.5% 局部未命中上微不足道的 <code>10 ns</code>（被 MTE 预取窗口完全隐藏），换取了 <strong>100% 消除远端长尾、无过境干扰以及 <code>3.50×</code>（<code>8.192 TB/s</code>）的满血对称真 UMA 吞吐</strong>！</p>
+</div>
+
+<footer>
+  纯 NPU 架构从“计算 DIE 中心”到“无缓存内存中心”：Home Agent 微架构重构指南 · 严格遵循“内存侧 0 MB 缓存、全部 L2 在 NPU 计算 Die”边界 · 自包含离线版（支持浅色/深色主题） · 2026-12-30
+</footer>
+</main>
+</div>
+
+<script>
+function toggleTheme() {
+  const html = document.documentElement;
+  const next = html.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+  html.setAttribute('data-theme', next);
+}
+
+const PROTO_STEPS = [
+  {
+    badge: "Step 0 / 5 · 初始态（全片 L2 未缓存，底座 0 缓存）",
+    cells: [
+      { cls: "state-cell", html: "<b>NPU AI Die 0 (64MB L2)</b>512B 超行 0x8200: Invalid<br>FixPipe 准备写出扇区 #3" },
+      { cls: "state-cell", html: "<b>NPU AI Die 2 (64MB L2)</b>512B 超行 0x8200: Invalid<br>MTE2 等待读取激活 X" },
+      { cls: "state-cell", html: "<b>无缓存 M-HA Slice #12</b>R-Dir: R_FINE_SDIR<br>S-Dir: Miss · 0MB 数据缓存" },
+      { cls: "state-cell", html: "<b>SWB 队列 &amp; HBM Stack #6</b>SWB: 0/64 占用<br>HBM: 旧值 V0, edir=[00]" }
+    ],
+    log: "[Step 0 · 初始态] 128B 激活扇区 X (PA = 0x0000_1A40_8380) 位于 512B 超行 0x0000_1A40_8200 的 Sector #3，经超行异或哈希 1^0^13 = 12 映射至无缓存 Memory Die 的 M-HA Slice #12。此时 Memory Die 无任何缓存，所有 AI Die 的 L2 也均未缓存该超行。点击“下一步”开始追踪。"
+  },
+  {
+    badge: "Step 1 / 5 · AI Die 0 FixPipe 写分配 X (Hint=Allocate) → 免读旧值获脏独占权",
+    cells: [
+      { cls: "state-cell ok", html: "<b>NPU AI Die 0 (64MB L2)</b>Sec3 = Unique-Dirty (V1)!<br>Sec0..2 = Invalid (扇区有效位)" },
+      { cls: "state-cell", html: "<b>NPU AI Die 2 (64MB L2)</b>512B 超行 0x8200: Invalid<br>等待 STARS 同步事件" },
+      { cls: "state-cell ok", html: "<b>无缓存 M-HA Slice #12</b>建 72b S-Dir 项: Tag=0x1A40<br>Sec3=[UD, Mask=0000_0001]" },
+      { cls: "state-cell", html: "<b>SWB 队列 &amp; HBM Stack #6</b>0 次 HBM 读取！(全扇区覆写)<br>HBM 仍为旧值 V0" }
+    ],
+    log: "[Step 1 · 128B 扇区写分配] AI Die 0 的 Cube 算完 Tile，经 FixPipe/MTE3 以 L2 Hint=Allocate 写出完整的 128B 扇区 X=V1。本地 L2 分配 512B 超行框但仅置位 Sector #3，并向 M-HA Slice #12 发送 WriteUniqueFull_Alloc。因 128B 全扇区覆写且 S-Dir 确认无其他 Die 缓存，M-HA 无需从 HBM 读旧值，直接在 S-Dir 记下 Sec3=[UD, OneHot=Die0] 并返回授权，V1 仅存于 AI Die 0 的 L2 中！"
+  },
+  {
+    badge: "Step 2 / 5 · AI Die 0 内部 Vector 核复用 X → 计算侧 L2 本地命中 (14.0 ns)",
+    cells: [
+      { cls: "state-cell ok", html: "<b>NPU AI Die 0 (64MB L2)</b>AIV MTE2 命中本地 L2 Sec3!<br>14.0 ns 读出并原地更新为 V2" },
+      { cls: "state-cell", html: "<b>NPU AI Die 2 (64MB L2)</b>512B 超行 0x8200: Invalid<br>即将发起跨 Die 读取" },
+      { cls: "state-cell", html: "<b>无缓存 M-HA Slice #12</b>完全静默！(0 报文到达)<br>保持 Sec3=[UD, Die0]" },
+      { cls: "state-cell", html: "<b>SWB 队列 &amp; HBM Stack #6</b>0 跨 Die 流量 · 0 HBM 访问<br>近端缓存优势 100% 保留" }
+    ],
+    log: "[Step 2 · 计算 Die 本地 L2 极速命中] AI Die 0 上的 Vector Core (AIV) 对刚生成的激活 X 做 LayerNorm 缩放并写回 V2。因为全部 64MB L2 就在 AI Die 0 硅片上且已持有 Sec3 的 UD 独占权，读写全程在 AI Die 0 内部以 14.0 ns 闭环完成，不向 Memory Die 发送半个字节！"
+  },
+  {
+    badge: "Step 3 / 5 · AI Die 2 跨 Die 读 X → M-HA 命中纯目录并发射 SnpSharedFwd",
+    cells: [
+      { cls: "state-cell hot", html: "<b>NPU AI Die 0 (64MB L2)</b>收到 VC1: SnpSharedFwd<br>(FwdDst=AI2, SinkSlot=#0x4A)" },
+      { cls: "state-cell hot", html: "<b>NPU AI Die 2 (64MB L2)</b>本地 L2 Miss → 预留 Slot#0x4A<br>经 VC0 发 ReadShared(X)" },
+      { cls: "state-cell hot", html: "<b>无缓存 M-HA Slice #12</b>S-Dir 命中! 见 Sec3=[UD,Die0]<br>占 MSHR#8，单播指令至 AI0" },
+      { cls: "state-cell", html: "<b>SWB 队列 &amp; HBM Stack #6</b>严禁读 HBM (HBM 仍是旧 V0)!<br>严禁先落盘折返 (省 43.5ns)" }
+    ],
+    log: "[Step 3 · 纯目录定位脏主] STARS 触发下一流水阶段，AI Die 2 的 MTE2 读取 X：先在本 Die 64MB L2 未命中，遂在本地 L2 Fill Buffer 锁好接收槽位 SinkSlot=#0x4A，经 VC0 下穿至 M-HA Slice #12。M-HA 查 1.125MB S-Dir 发现最新脏数据远在 AI Die 0 的 L2 里（Memory Die 自己无缓存且 HBM 值已过期），立即经 VC1 向 AI Die 0 单播 SnpSharedFwd(Dst=Die2, Slot=#0x4A)。"
+  },
+  {
+    badge: "Step 4 / 5 · L2↔L2 DCT 经底座 Xbar 纯电路切通直传 (51.0 ns, 0 HBM 带宽!)",
+    cells: [
+      { cls: "state-cell ok", html: "<b>NPU AI Die 0 (64MB L2)</b>读出 128B V2 射入 VC5 Xbar<br>移交脏主权，本地降为 SC" },
+      { cls: "state-cell ok", html: "<b>NPU AI Die 2 (64MB L2)</b>51.0 ns 对号落入 Slot#0x4A!<br>接管脏主权 (PassDirty) 或共享" },
+      { cls: "state-cell ok", html: "<b>无缓存 M-HA Slice #12</b>更新 Sec3 掩码 · 释放 MSHR#8<br>数据不驻留 M-HA (0MB 缓存!)" },
+      { cls: "state-cell ok", html: "<b>SWB 队列 &amp; HBM Stack #6</b>HBM 读写次数 = 0！<br>(对比落盘折返省 256B HBM 流量)" }
+    ],
+    log: "[Step 4 · 无缓存底座 DCT 切通直传] AI Die 0 L2 吐出 128B 最新值 V2，经 VC5 直接穿过 Memory-Die 高基数交叉开关射入 AI Die 2 预留的 Slot#0x4A，端到端仅 51.0 ns！注意：若采用流水线脏主权移交 (PassDirty)，脏义务直接转交 AI Die 2 L2 (Sec3=[UD, Die2])；若为多消费者广播，则顺路抄送 1 份入 8KB SWB 异步刷入 HBM，全程不在 Memory Die 留存任何缓存！"
+  },
+  {
+    badge: "Step 5 / 5 · 算子结束写直达输出 (NCA) 或目录替换 → SWB 预锁信用无死锁落盘",
+    cells: [
+      { cls: "state-cell", html: "<b>NPU AI Die 0 (64MB L2)</b>收到精准单播 CMO Invalid<br>Sec3 置 Invalid 腾出 L2 空间" },
+      { cls: "state-cell", html: "<b>NPU AI Die 2 (64MB L2)</b>收到带 SWB 信用的 Flush 嗅探<br>经 VC2 无阻塞吐出最终脏值 V3" },
+      { cls: "state-cell ok", html: "<b>无缓存 M-HA Slice #12</b>S0 预先锁好 SWB#5 槽位!<br>收齐 VC2 后清除 S-Dir 表项" },
+      { cls: "state-cell ok", html: "<b>SWB 队列 &amp; HBM Stack #6</b>V3 经 SWB#5 突发写入 HBM#6!<br>SWB 排空归零 · 准备跨卡发送" }
+    ],
+    log: "[Step 5 · SWB 预锁信用无死锁落盘] 算子阶段结束，SDMA 发起范围 CMO Flush 以准备跨卡 UB/RDMA 发送。M-HA Slice #12 查 S-Dir 得知仅 AI Die 2 握有脏扇区 V3：在发出 VC1 刷回嗅探前，M-HA 强制在 8KB SWB FIFO 中预先锁留 SWB#5 空槽信用！AI Die 2 经最高优 VC2 吐回 128B V3 直入 SWB#5 并刷入 HBM Stack #6，既无全片盲目广播，又在 0 底座缓存下 100% 免疫写回死锁。"
+  }
+];
+
+let protoIdx = 0;
+function stepProto(dir) {
+  protoIdx = dir === 0 ? 0 : Math.min(protoIdx + 1, PROTO_STEPS.length - 1);
+  const st = PROTO_STEPS[protoIdx];
+  document.getElementById('protoStepBadge').textContent = st.badge;
+  for (let k = 0; k < 4; k++) {
+    const el = document.getElementById('pc' + k);
+    el.className = st.cells[k].cls;
+    el.innerHTML = st.cells[k].html;
+  }
+  document.getElementById('protoLog').textContent = st.log;
+}
+
+const WORKLOADS = [
+  {
+    cells: [
+      { cls: "state-cell ok", html: "<b>可持续有效 HBM 带宽</b>C-HA: 2.34 TB/s (28.6%)<br>M-HA: 8.19 TB/s (3.50×!)" },
+      { cls: "state-cell ok", html: "<b>单笔访存空载延迟</b>C-HA: 均 122.3 / 远 148.5ns<br>M-HA NCA 快道: 89.0 ns" },
+      { cls: "state-cell ok", html: "<b>S-Dir 目录污染与驱逐</b>C-HA: 穿透宿主 Die NoC<br>M-HA: 0 分配 (R-Dir 拦截)" },
+      { cls: "state-cell ok", html: "<b>Memory Die 缓存开销</b>0 MiB 数据缓存!<br>纯目录仅 18.13 MiB" }
+    ],
+    desc: "[算子 A · LLM Decode 大规模只读权重与历史 KV 流式拉取（MTE2 Hint = Non-Allocate）] 权重与长上下文 KV 均匀条带化在 8 颗 HBM3E 上。传统计算中心架构受限于计算 Die 海岸线分裂后的跨 Die 二分带宽 (B_D/r = 2.048/0.875 = 2.34 TB/s)，71% 的 HBM 带宽无法送达算力核；无缓存内存中心释放 100% 海岸线直连底座，配合 128KB R-Dir 1ns 快道，以 89.0 ns 恒定延迟吃满 8.192 TB/s，且零污染计算侧 512MB L2。"
+  },
+  {
+    cells: [
+      { cls: "state-cell ok", html: "<b>跨 Die 脏扇区传递延迟</b>C-HA 三角网: 91.5 ns<br>M-HA L2↔L2 DCT: 51.0 ns" },
+      { cls: "state-cell hot", html: "<b>若无 DCT (落盘折返惩罚)</b>延迟恶化至 94.5 ns<br>且白烧 2× HBM 读写带宽" },
+      { cls: "state-cell ok", html: "<b>过境干扰兄弟 AI Die</b>C-HA: 穿透中间 Die NoC<br>M-HA: 0.0 TB/s 计算网过境" },
+      { cls: "state-cell ok", html: "<b>核心立功硬件模块</b>512B/128B 扇区 S-Dir<br>+ 底座 Xbar DCT 切通" }
+    ],
+    desc: "[算子 B · 跨 AI Die 算子流水线与张量并行中间激活移交（MTE3 L2 Allocate → 兄弟 Die MTE2 读）] 生产者 AI Die 将中间结果留在本地 64MB L2 中；消费者 AI Die 读取时，无缓存 M-HA 精确命中 10-bit 扇区目录并发起 Peer DCT，128B 脏扇区直接经底座交叉开关切通射入消费者 L2 并完成脏主权移交，全程 0 次 HBM 访问、0 字节底座缓存驻留。"
+  },
+  {
+    cells: [
+      { cls: "state-cell ok", html: "<b>1,024 次归约完成时间</b>C-HA L2 乒乓: 93.70 µs<br>M-HA 在途合并: 1.126 µs" },
+      { cls: "state-cell ok", html: "<b>端到端归约加速倍率</b>相对 C-HA 提速 83.21×!<br>相对纯 DCT 提速 46.38×" },
+      { cls: "state-cell ok", html: "<b>实际触发 HBM 写突发数</b>从 1,024 次跨网搬运<br>合并压缩至仅 16 次 HBM 写" },
+      { cls: "state-cell ok", html: "<b>底座新增存储代价</b>仅 4 KiB/切片 瞬态寄存器<br>(严格 0 MB 持久缓存!)" }
+    ],
+    desc: "[算子 C · MoE 8-Die 动态路由计数与稀疏梯度 Scatter-Add（Vector SIMT AtomicAdd）] 8 颗 AI Die 并发更新热门专家计数或同一 Embedding 梯度行。无缓存 M-HA 无需任何 SLC，直接利用首笔请求等待 HBM 颗粒读取的 68 ns 天然窗口，在 MSHR 瞬态累加器中把后续蜂拥而至的同地址增量单拍合并，读回旧值后一次相加写回 HBM 并立即清空释放槽位。"
+  },
+  {
+    cells: [
+      { cls: "state-cell ok", html: "<b>本 Die L2 命中延迟</b>C-HA: 14.0 ns<br>M-HA: 14.0 ns (零退化!)" },
+      { cls: "state-cell ok", html: "<b>单 Die 私有 Tile 目录开销</b>R-Dir 标为 R_SINGLE_DIE<br>0 次 S-Dir 分配与嗅探" },
+      { cls: "state-cell ok", html: "<b>在途并发窗口支撑力</b>每切片 1,024 无数据 MSHR<br>请求侧 MTE ROB 对号入座" },
+      { cls: "state-cell ok", html: "<b>算子边界 CMO 清刷效率</b>按掩码仅向持脏 Die 单播<br>其余 7 颗 Die L2 零打扰" }
+    ],
+    desc: "[算子 D · 片内高复用 FlashAttention / GEMM 分块流水（L2 Way-Lock + 局部 Allocate）] Q/K/V 分块在各自 AI Die 内部 64MB L2 与核内 L1/UB 之间高频复用。由于全部 512MB L2 100% 留在 NPU 计算 Die 上，近端 14.0 ns 极速命中与带宽放大效应毫发无损；同时 R-Dir 将各 Die 私有工作区标记为 R_SINGLE_DIE，连底座 S-Dir 都无需占用。"
+  }
+];
+
+function selectWorkload(idx) {
+  const btns = document.querySelectorAll('#wkTabs .btn.tab');
+  btns.forEach((b, i) => b.classList.toggle('active', i === idx));
+  const wk = WORKLOADS[idx];
+  for (let k = 0; k < 4; k++) {
+    const el = document.getElementById('wm' + k);
+    el.className = wk.cells[k].cls;
+    el.innerHTML = wk.cells[k].html;
+  }
+  document.getElementById('wkDesc').textContent = wk.desc;
+}
+</script>
+</body>
+</html>

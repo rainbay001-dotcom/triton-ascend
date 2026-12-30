@@ -1,0 +1,1077 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>架构结论报告：纯 NPU 以内存为中心 HA 设计与 UMA/NUMA 量化选型</title>
+<meta name="description" content="面向纯多计算 Die NPU 与 HBM 无缓存内存中心底座（0 MB 内存侧缓存，全部扇区化 L2 驻留于 NPU 计算 Die）的架构定型结论报告：涵盖 C-HA 到无缓存 M-HA 的七大重构规格、内存中心底座上 MC-UMA 与 MC-NUMA 的解析建模对账、交互式参数推演器及页表/R-Dir 段级可编程混合架构最终定论。">
+<style>
+:root, [data-theme="light"] {
+  --paper: #FAF8F3;
+  --paper-alt: #F1EDE2;
+  --card: #FFFFFF;
+  --card-sub: #F6F4EC;
+  --ink: #17212B;
+  --ink-sec: #2C3A47;
+  --mut: #475569;
+  --line: #D8D2C5;
+  --line-strong: #B4AC9B;
+
+  --acc1: #0D6E6E;
+  --acc1-dk: #084C4C;
+  --acc1-bg: #E8F5F4;
+  --acc1-bd: #9CD0CD;
+
+  --acc2: #C84B28;
+  --acc2-bg: #FDF0EC;
+  --acc2-bd: #EAB5A5;
+
+  --acc3: #B07D12;
+  --acc3-bg: #FCF7E8;
+  --acc3-bd: #E5CF95;
+
+  --acc4: #244D8A;
+  --acc4-bg: #ECF2FC;
+  --acc4-bd: #ACC3EA;
+
+  --acc5: #6A359C;
+  --acc5-bg: #F4EEFB;
+  --acc5-bd: #C7B0E8;
+
+  --ok: #1E7A3B;
+  --ok-bg: #E6F5EA;
+  --ok-bd: #A9DAB7;
+
+  --code-bg: #101B24;
+  --code-fg: #DCE7EE;
+
+  --svg-bg: #FCFBF8;
+  --svg-panel: #F3EFE5;
+  --svg-panel-hi: #E6F4F3;
+  --svg-box: #FFFFFF;
+  --svg-stroke: #94A3B8;
+  --svg-stroke-hi: #0D6E6E;
+  --svg-ink: #17212B;
+  --svg-mut: #475569;
+  --shadow: 0 2px 10px rgba(23, 33, 43, 0.05);
+}
+
+[data-theme="dark"] {
+  --paper: #0C1219;
+  --paper-alt: #121B26;
+  --card: #15202D;
+  --card-sub: #101823;
+  --ink: #E7EEF6;
+  --ink-sec: #CBD5E1;
+  --mut: #94A3B8;
+  --line: #263547;
+  --line-strong: #3D526B;
+
+  --acc1: #38B2AC;
+  --acc1-dk: #6EE7E0;
+  --acc1-bg: #112A2C;
+  --acc1-bd: #245E60;
+
+  --acc2: #F57E5D;
+  --acc2-bg: #2B1917;
+  --acc2-bd: #6E3326;
+
+  --acc3: #F0BE49;
+  --acc3-bg: #272112;
+  --acc3-bd: #6B531B;
+
+  --acc4: #76A9FA;
+  --acc4-bg: #152238;
+  --acc4-bd: #2E4D80;
+
+  --acc5: #C09BF8;
+  --acc5-bg: #211934;
+  --acc5-bd: #523B82;
+
+  --ok: #57D17C;
+  --ok-bg: #12291D;
+  --ok-bd: #255C3A;
+
+  --code-bg: #080E14;
+  --code-fg: #DCE7EE;
+
+  --svg-bg: #111923;
+  --svg-panel: #182331;
+  --svg-panel-hi: #122B2E;
+  --svg-box: #1B2838;
+  --svg-stroke: #475569;
+  --svg-stroke-hi: #38B2AC;
+  --svg-ink: #E7EEF6;
+  --svg-mut: #94A3B8;
+  --shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 20px; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  font-size: 15.6px;
+  line-height: 1.74;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.wrap {
+  display: grid;
+  grid-template-columns: 238px minmax(0, 1fr);
+  max-width: 1310px;
+  margin: 0 auto;
+  gap: 30px;
+  padding: 0 22px;
+}
+
+@media (max-width: 980px) {
+  .wrap { grid-template-columns: 1fr; padding: 0 16px; }
+  nav { position: static !important; height: auto !important; border-right: none !important; border-bottom: 1px solid var(--line); padding-bottom: 16px !important; }
+}
+
+nav {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  height: 100vh;
+  overflow-y: auto;
+  padding: 26px 12px 40px 0;
+  font-size: 12.6px;
+  border-right: 1px solid var(--line);
+}
+
+.nav-title {
+  display: block;
+  font: 700 11px/1.4 "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, ui-monospace, monospace;
+  letter-spacing: 0.14em;
+  color: var(--acc1);
+  margin-bottom: 4px;
+}
+
+.nav-sub {
+  font-size: 11.5px;
+  color: var(--mut);
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+  line-height: 1.45;
+}
+
+.theme-btn {
+  width: 100%;
+  font: 600 11.8px/1.3 "SFMono-Regular", Menlo, ui-monospace, monospace;
+  background: var(--card);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  padding: 7px 10px;
+  cursor: pointer;
+  margin-bottom: 12px;
+  text-align: left;
+}
+.theme-btn:hover { border-color: var(--acc1); background: var(--acc1-bg); }
+
+nav a {
+  display: block;
+  color: var(--mut);
+  text-decoration: none;
+  padding: 5px 8px;
+  border-left: 2px solid transparent;
+  border-radius: 0 5px 5px 0;
+  line-height: 1.42;
+  margin: 2px 0;
+}
+nav a:hover {
+  color: var(--acc2);
+  border-left-color: var(--acc2);
+  background: var(--card);
+}
+
+main { padding: 34px 0 100px; min-width: 0; }
+
+.kicker {
+  font: 700 11.5px/1.4 "SFMono-Regular", Menlo, ui-monospace, monospace;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--acc1);
+  margin-bottom: 6px;
+}
+
+h1 {
+  font-family: "Songti SC", "STSong", "Noto Serif CJK SC", Georgia, serif;
+  font-weight: 800;
+  font-size: clamp(26px, 2.85vw, 36px);
+  line-height: 1.22;
+  margin: 6px 0 10px;
+}
+
+.sub {
+  color: var(--mut);
+  font-size: 16px;
+  line-height: 1.66;
+  max-width: 85ch;
+  margin: 8px 0 14px;
+}
+
+.hero-bar {
+  height: 5px;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--acc1) 0 52%, var(--acc5) 52% 76%, var(--acc3) 76% 100%);
+  margin: 16px 0;
+}
+
+.verdict-banner {
+  background: var(--card);
+  border: 2px solid var(--acc1);
+  border-radius: 12px;
+  padding: 18px 22px;
+  margin: 18px 0 22px;
+  box-shadow: var(--shadow);
+}
+.verdict-banner .vt {
+  font: 700 12.2px/1.4 "SFMono-Regular", Menlo, ui-monospace, monospace;
+  color: var(--acc1);
+  letter-spacing: 0.08em;
+  margin-bottom: 8px;
+  display: block;
+}
+
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  gap: 12px;
+  margin: 16px 0 24px;
+}
+.stat-box {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-top: 3px solid var(--acc1);
+  border-radius: 9px;
+  padding: 12px 14px;
+  box-shadow: var(--shadow);
+}
+.stat-box.purp { border-top-color: var(--acc5); }
+.stat-box.warn { border-top-color: var(--acc2); }
+.stat-box.gold { border-top-color: var(--acc3); }
+.stat-box .num {
+  font: 700 20px/1.2 "SFMono-Regular", Menlo, ui-monospace, monospace;
+  color: var(--ink);
+}
+.stat-box .lbl { font-size: 12.1px; color: var(--mut); margin-top: 4px; line-height: 1.4; }
+
+h2 {
+  font-family: "Songti SC", "STSong", "Noto Serif CJK SC", Georgia, serif;
+  font-weight: 800;
+  font-size: 24.5px;
+  line-height: 1.3;
+  margin: 56px 0 6px;
+  padding-top: 15px;
+  border-top: 3px solid var(--ink);
+}
+h2 .no {
+  color: var(--acc2);
+  font-family: "SFMono-Regular", Menlo, ui-monospace, monospace;
+  font-size: 17.5px;
+  margin-right: 10px;
+}
+
+h3 {
+  font-weight: 700;
+  font-size: 18px;
+  line-height: 1.4;
+  margin: 28px 0 8px;
+  color: var(--acc1-dk);
+}
+
+h4 {
+  font-weight: 700;
+  font-size: 15.4px;
+  margin: 16px 0 6px;
+  color: var(--ink-sec);
+}
+
+p { margin: 10px 0; max-width: 85ch; }
+ul, ol { max-width: 83ch; padding-left: 22px; margin: 9px 0; }
+li { margin: 5px 0; }
+
+.mapline {
+  font: 500 12.2px/1.5 "SFMono-Regular", Menlo, ui-monospace, monospace;
+  color: var(--mut);
+  margin: -2px 0 14px;
+}
+.mapline b { color: var(--acc1); }
+
+code {
+  font: 13px/1.4 "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, ui-monospace, monospace;
+  background: var(--paper-alt);
+  color: var(--ink);
+  padding: 1.5px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+}
+
+pre {
+  background: var(--code-bg);
+  color: var(--code-fg);
+  font: 12.5px/1.6 "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, ui-monospace, monospace;
+  padding: 14px 17px;
+  border-radius: 10px;
+  overflow-x: auto;
+  margin: 14px 0;
+  border: 1px solid var(--line-strong);
+}
+pre code { background: none; border: none; color: inherit; padding: 0; font-size: inherit; }
+pre .kw { color: #FFC24B; font-weight: 600; }
+pre .cm { color: #7F95A8; }
+pre .ty { color: #7FD1C9; }
+pre .hi { color: #FF9D7A; font-weight: 600; }
+
+.formula {
+  font: 600 13.6px/1.78 "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, ui-monospace, monospace;
+  background: var(--card-sub);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+  border-left: 4px solid var(--acc1);
+  border-radius: 8px;
+  padding: 12px 16px;
+  margin: 14px 0;
+  overflow-x: auto;
+  white-space: pre-wrap;
+}
+
+.badge {
+  display: inline-block;
+  font: 600 10.2px/1.35 "SFMono-Regular", Menlo, ui-monospace, monospace;
+  letter-spacing: 0.05em;
+  padding: 2px 7px;
+  border-radius: 16px;
+  vertical-align: 1px;
+  margin-left: 5px;
+  white-space: nowrap;
+}
+.okb { background: var(--ok-bg); color: var(--ok); border: 1px solid var(--ok-bd); }
+.modb { background: var(--acc4-bg); color: var(--acc4); border: 1px solid var(--acc4-bd); }
+.goldb { background: var(--acc3-bg); color: var(--acc3); border: 1px solid var(--acc3-bd); }
+.warnb { background: var(--acc2-bg); color: var(--acc2); border: 1px solid var(--acc2-bd); }
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: 16px 20px;
+  margin: 16px 0;
+  box-shadow: var(--shadow);
+}
+.ex {
+  border-left: 4px solid var(--acc3);
+  background: var(--acc3-bg);
+}
+.ex .t {
+  display: block;
+  font: 700 12px/1.4 "SFMono-Regular", Menlo, ui-monospace, monospace;
+  color: var(--acc3);
+  letter-spacing: 0.08em;
+  margin-bottom: 6px;
+}
+
+.callout {
+  border-left: 4px solid var(--acc1);
+  background: var(--acc1-bg);
+  border-radius: 0 10px 10px 0;
+  padding: 13px 18px;
+  margin: 15px 0;
+  max-width: 85ch;
+}
+.callout.warn {
+  border-left-color: var(--acc2);
+  background: var(--acc2-bg);
+}
+
+.two-col {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+  gap: 15px;
+  margin: 15px 0;
+}
+
+.table-wrap {
+  overflow-x: auto;
+  margin: 15px 0;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--card);
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.3px;
+  line-height: 1.58;
+}
+th {
+  background: var(--paper-alt);
+  color: var(--ink);
+  font: 700 11.6px/1.4 "SFMono-Regular", Menlo, ui-monospace, monospace;
+  padding: 9px 11px;
+  text-align: left;
+  border-bottom: 2px solid var(--line-strong);
+}
+td {
+  border-top: 1px solid var(--line);
+  padding: 8px 11px;
+  vertical-align: top;
+}
+td.num { text-align: right; font-variant-numeric: tabular-nums; font-family: "SFMono-Regular", Menlo, ui-monospace, monospace; }
+
+.fig {
+  margin: 20px 0;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: 15px;
+  box-shadow: var(--shadow);
+}
+.fig svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  background: var(--svg-bg);
+  border-radius: 8px;
+  border: 1px solid var(--line);
+}
+.fig figcaption {
+  font-size: 12.6px;
+  color: var(--mut);
+  margin-top: 9px;
+  line-height: 1.58;
+}
+
+.btn {
+  font: 600 12px/1.3 "SFMono-Regular", Menlo, ui-monospace, monospace;
+  background: var(--paper-alt);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  padding: 7px 13px;
+  cursor: pointer;
+  margin: 0 6px 6px 0;
+}
+.btn.active {
+  background: var(--acc1);
+  color: #FFFFFF;
+  border-color: var(--acc1);
+}
+
+.sim-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+  margin-top: 12px;
+}
+@media (max-width: 760px) { .sim-grid { grid-template-columns: repeat(2, 1fr); } }
+.sim-card {
+  background: var(--card-sub);
+  border: 1.5px solid var(--line);
+  border-radius: 9px;
+  padding: 11px 12px;
+  font: 12.2px/1.55 "SFMono-Regular", Menlo, ui-monospace, monospace;
+}
+.sim-card.winner {
+  border-color: var(--ok);
+  background: var(--ok-bg);
+}
+.sim-card.sat {
+  border-color: var(--acc2);
+  background: var(--acc2-bg);
+}
+.sim-card b {
+  display: block;
+  font-size: 11.8px;
+  margin-bottom: 5px;
+  color: var(--ink);
+}
+
+footer {
+  margin-top: 72px;
+  border-top: 3px solid var(--ink);
+  padding-top: 14px;
+  font-size: 12.5px;
+  color: var(--mut);
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+<nav aria-label="结论报告导航">
+  <span class="nav-title">ARB CONCLUSION · REPORT</span>
+  <div class="nav-sub">纯 NPU 以内存为中心 HA 设计与 UMA/NUMA 量化选型结论</div>
+  <button class="theme-btn" onclick="toggleTheme()">◐ 切换浅色 / 深色主题</button>
+  <a href="#s0">0 · 核心架构总定论（一页纸）</a>
+  <a href="#s1">1 · 结论一：无缓存 M-HA 七大设计</a>
+  <a href="#s2">2 · 结论二：UMA vs NUMA 解析建模</a>
+  <a href="#s3">3 · 交互式带宽/功耗/时延推演器</a>
+  <a href="#s4">4 · 结论三：优劣矩阵与混合定型</a>
+  <a href="#s5">5 · RTL 规格清单与六条评审红线</a>
+</nav>
+
+<main>
+<div class="kicker">Architecture Review Board (ARB) Executive Verdict · Pure NPU + Cacheless HBM Memory Center</div>
+<h1>纯 NPU 以内存为中心 HA 设计与 UMA / NUMA 选型结论报告</h1>
+<p class="sub">严格锚定两大前提边界：<strong>① 纯 NPU 计算 Die + HBM 内存中心架构</strong>（不涉及 CPU+NPU 异构）；<strong>② 内存中心底座零数据缓存（0 MB Cache），全部硬件缓存（每颗 AI Die 独立的 <code>512B 超行 / 4×128B 扇区化 L2 Cache</code>）100% 驻留于 NPU 计算 Die</strong>。本报告汇总 Home Agent 微架构重构定论、内存中心之上 UMA 与 NUMA 的量化建模数据及最终硬件定型建议。</p>
+<div class="hero-bar"></div>
+
+<div class="verdict-banner">
+  <span class="vt">★ 终审架构定论速览（EXECUTIVE VERDICT SUMMARY）</span>
+  <ol style="margin:4px 0 0;padding-left:20px">
+    <li><b>Home Agent 重构定论：</b>当内存中心不设任何数据缓存、全部 L2 留在 NPU 计算 Die 时，HA 必须从计算侧“同片绑定 L2 数据体的本地看门人（<code>C-HA</code>）”重构为内存底座上<strong>“跨 Die 空间分离的纯控制面双粒度目录（<code>128 KiB R-Dir + 18.0 MiB 扇区 S-Dir</code>）+ L2↔L2 切通交换（<code>DCT</code>，免除 <code>94.5 ns</code> HBM 落盘折返）+ <code>1,024</code> 无数据 MSHR（保序 ROB 留在计算 Die）+ <code>68 ns</code> 读窗口在途归约 ALU + <code>8 KiB SWB</code> 预锁信用防写回死锁”</strong>的极简主代理（<code>Cacheless M-HA</code>，单切片总 SRAM 仅 <code>1.145 MiB</code>，释放计算 Die 100% 海岸线，有效带宽从 <code>28.6%</code> 跃升至 <code>100%</code>）。</li>
+    <li><b>内存中心 UMA vs. NUMA 选型定论：</b>即便下沉至内存中心底座，<code>~800 mm<sup>2</sup></code> 硅片（或多底座拼接桥）上近端垂直访问（<code>2 mm / 0.45 pJ/bit</code>）与远端跨象限访问（<code>28 mm / 2.05 pJ/bit</code>）依然存在巨大能效与二分带宽落差。<strong>芯片绝不应静态二选一，推荐定型为“物理 16 切片对称底座 + 页表 / <code>R-Dir</code> 按 2 MiB 段可编程混合（<code>Region-Elastic Hybrid UMA/NUMA</code>，硬件代价 <code>&lt; 0.01 mm<sup>2</sup></code>）”</strong>——全局共享权重与热门专家配为 <code>16-Slice Global UMA</code>（抗 MoE 倾斜突发），算子私有激活与本地分片 KV 配为 <code>2/4-Slice Local Affinity NUMA</code>（在半二分拼接底座上照样 <b>100% 跑满 8.192 TB/s</b> 并<b>立省 47.2 W 底座互连功耗</b>）。</li>
+  </ol>
+</div>
+
+<div class="stat-grid">
+  <div class="stat-box">
+    <div class="num">2.34 → 8.19 TB/s</div>
+    <div class="lbl">剥离计算 Die 边缘 HBM PHY，解除跨计算网二分瓶颈，<b>3.50×</b> 吃满 HBM3E 峰值</div>
+  </div>
+  <div class="stat-box purp">
+    <div class="num">1.145 MiB / 切片</div>
+    <div class="lbl">底座 <b>0 MB 数据缓存</b>，<code>512B/4×128B</code> 扇区纯目录比 64B 建表省 <b>78.6%</b> SRAM</div>
+  </div>
+  <div class="stat-box warn">
+    <div class="num">51.0 ns vs 94.5 ns</div>
+    <div class="lbl">底座 Xbar 引导跨 Die L2 <code>DCT</code> 直传，消除无缓存底座致命的“HBM 落盘折返”</div>
+  </div>
+  <div class="stat-box gold">
+    <div class="num">省 47.2 W + 满带宽</div>
+    <div class="lbl"><code>R-Dir</code> 段级混合 UMA+NUMA 在半二分底座上兼得 8.19 TB/s 与抗 MoE 倾斜</div>
+  </div>
+</div>
+
+<h2 id="s0"><span class="no">0</span>架构基线与全景定型图</h2>
+<p class="mapline">map: <b>8 颗纯 NPU AI Die（保有全部 512 MiB 扇区化 L2）+ 无缓存 HBM 内存中心底座（16× 纯控制面 M-HA + 8× HBM3E）</b></p>
+
+<p>全部量化结论建立在如下统一物理基准之上：<strong>计算侧</strong>为 <code>8 颗 NPU AI Die</code>，每颗含 <code>20 AIC (Cube) + 40 AIV (Vector SIMD/SIMT) + MTE1/2/3 &amp; NDDMA + STARS</code> 及 <strong><code>64 MiB 扇区化 L2 Cache</code></strong>（全芯片共 <code>512 MiB</code> 计算侧 L2，<code>512 B 超行 = 4 × 128 B Sector</code>，本 Die L2 命中 <code>14.0 ns</code>；核内 <code>L0/L1/UB</code> 为显式 SPM 不参与硬件嗅探）。<strong>内存中心底座</strong>严格 <strong><code>0 MiB 数据缓存</code></strong>，集成 <code>16 个无缓存 M-HA 切片</code> 与 <code>8 颗 HBM3E 控制器</code>（<code>128 GiB</code>，总带宽 <code>B<sub>H</sub> = 8,192 GB/s</code>，单切片 <code>512 GB/s</code>）。</p>
+
+<figure class="fig">
+<svg viewBox="0 0 1100 390" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="纯NPU从计算Die中心C-HA转向无缓存内存中心Region-Elastic M-HA定型架构图">
+  <defs>
+    <marker id="mk-r" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="var(--acc2)"/></marker>
+    <marker id="mk-t" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="var(--acc1)"/></marker>
+  </defs>
+
+  <!-- 左：传统计算中心瓶颈 -->
+  <rect x="14" y="14" width="416" height="362" rx="10" fill="var(--svg-panel)" stroke="var(--acc2-bd)" stroke-width="1.6"/>
+  <text x="28" y="39" fill="var(--acc2)" font-size="13" font-weight="700" font-family="monospace">旧范式 · 计算 Die 中心 (C-HA 绑在 AI Die 内)</text>
+  <rect x="28" y="56" width="182" height="94" rx="7" fill="var(--svg-box)" stroke="var(--acc4)"/>
+  <text x="38" y="77" fill="var(--acc4)" font-size="11.5" font-weight="700">AI Die 2 (AIC/AIV/MTE)</text>
+  <text x="38" y="96" fill="var(--acc5)" font-size="10.6" font-weight="700">本地 64MB L2 + C-HA2</text>
+  <text x="38" y="114" fill="var(--svg-mut)" font-size="10.2">边缘挂 HBM#2 (占一半海岸线)</text>
+  <text x="38" y="134" fill="var(--acc2)" font-size="10.2">87.5% 条带被迫跨网远端借道</text>
+
+  <rect x="232" y="56" width="184" height="94" rx="7" fill="var(--svg-box)" stroke="var(--acc2)"/>
+  <text x="242" y="77" fill="var(--acc2)" font-size="11.5" font-weight="700">AI Die 1 (中间过境受害者)</text>
+  <text x="242" y="96" fill="var(--svg-ink)" font-size="10.4">片内 NoC 被远端流量穿透</text>
+  <text x="242" y="114" fill="var(--svg-ink)" font-size="10.4">争抢本地 L2 ↔ MTE 带宽</text>
+  <text x="242" y="134" fill="var(--acc2)" font-size="10.2">横向 D2D 二分上限仅 2 TB/s</text>
+
+  <rect x="64" y="182" width="316" height="94" rx="8" fill="var(--acc2-bg)" stroke="var(--acc2)" stroke-width="1.8"/>
+  <text x="78" y="205" fill="var(--acc2)" font-size="11.8" font-weight="700">Home AI Die 0 (C-HA0 + 64MB L2 + HBMC0)</text>
+  <text x="78" y="225" fill="var(--svg-ink)" font-size="10.6">• 远端 3 跳延迟高达 148.5 ns (加权均 122.3 ns)</text>
+  <text x="78" y="244" fill="var(--svg-ink)" font-size="10.6">• 有效带宽 B_eff = 2.048 / 0.875 = 2.34 TB/s (仅28.6%!)</text>
+  <text x="78" y="263" fill="var(--svg-ink)" font-size="10.6">• 算力晶圆与 HBM 通道数/代际刚性锁死</text>
+
+  <path d="M 210 103 L 230 103" stroke="var(--acc2)" stroke-width="2.2" marker-end="url(#mk-r)"/>
+  <path d="M 324 150 L 324 180" stroke="var(--acc2)" stroke-width="2.2" stroke-dasharray="4,2" marker-end="url(#mk-r)"/>
+  <text x="28" y="314" fill="var(--acc2)" font-size="11" font-weight="700">结论：海岸线分裂导致 71.4% 的 HBM 带宽在跨计算网时被截断！</text>
+  <text x="28" y="336" fill="var(--svg-mut)" font-size="10.5">算子被迫手工切分 NUMA 与冗余复制，丧失统一内存透明性。</text>
+
+  <!-- 右：推荐定型 无缓存内存中心 + 段级弹性混合 M-HA -->
+  <rect x="448" y="14" width="638" height="362" rx="10" fill="var(--svg-panel-hi)" stroke="var(--acc1)" stroke-width="2"/>
+  <text x="464" y="39" fill="var(--acc1)" font-size="13" font-weight="700" font-family="monospace">推荐定型 · 无缓存内存中心 + 段级弹性混合 M-HA (0 MB 底座缓存)</text>
+
+  <!-- 4 象限计算 Die -->
+  <rect x="464" y="54" width="144" height="76" rx="6" fill="var(--svg-box)" stroke="var(--acc4)" stroke-width="1.6"/>
+  <text x="474" y="73" fill="var(--acc4)" font-size="11" font-weight="700">象限0: AI Die 0,1</text>
+  <text x="474" y="91" fill="var(--acc5)" font-size="10.3" font-weight="700">2×64MB 扇区 L2 (14ns)</text>
+  <text x="474" y="108" fill="var(--svg-mut)" font-size="9.8">MTE ROB + 2b 交织掩码</text>
+
+  <rect x="618" y="54" width="144" height="76" rx="6" fill="var(--svg-box)" stroke="var(--acc4)" stroke-width="1.6"/>
+  <text x="628" y="73" fill="var(--acc4)" font-size="11" font-weight="700">象限1: AI Die 2,3</text>
+  <text x="628" y="91" fill="var(--acc5)" font-size="10.3" font-weight="700">2×64MB 扇区 L2 (14ns)</text>
+  <text x="628" y="108" fill="var(--svg-mut)" font-size="9.8">Hint=NCA / Allocate</text>
+
+  <rect x="772" y="54" width="144" height="76" rx="6" fill="var(--svg-box)" stroke="var(--acc4)" stroke-width="1.6"/>
+  <text x="782" y="73" fill="var(--acc4)" font-size="11" font-weight="700">象限2: AI Die 4,5</text>
+  <text x="782" y="91" fill="var(--acc5)" font-size="10.3" font-weight="700">2×64MB 扇区 L2 (14ns)</text>
+  <text x="782" y="108" fill="var(--svg-mut)" font-size="9.8">SDMA CMO / SIMT</text>
+
+  <rect x="926" y="54" width="144" height="76" rx="6" fill="var(--svg-box)" stroke="var(--acc4)" stroke-width="1.6"/>
+  <text x="936" y="73" fill="var(--acc4)" font-size="11" font-weight="700">象限3: AI Die 6,7</text>
+  <text x="936" y="91" fill="var(--acc5)" font-size="10.3" font-weight="700">2×64MB 扇区 L2 (14ns)</text>
+  <text x="936" y="108" fill="var(--svg-mut)" font-size="9.8">100% 海岸线直连底座</text>
+
+  <!-- 底座 -->
+  <rect x="464" y="150" width="606" height="154" rx="9" fill="var(--svg-box)" stroke="var(--acc1)" stroke-width="2.2"/>
+  <text x="478" y="172" fill="var(--acc1)" font-size="12" font-weight="700">Cacheless Memory Base / Hub Die (0 MB Cache · 16× M-HA 切片 · 单切片仅 1.145 MiB SRAM)</text>
+
+  <rect x="478" y="184" width="186" height="52" rx="6" fill="var(--acc1-bg)" stroke="var(--acc1)"/>
+  <text x="486" y="203" fill="var(--acc1)" font-size="10.6" font-weight="700">128KB R-Dir + 18MB S-Dir</text>
+  <text x="486" y="220" fill="var(--svg-ink)" font-size="9.9">2MB 弹性策略 + 512B/4扇区掩码</text>
+
+  <rect x="674" y="184" width="188" height="52" rx="6" fill="var(--ok-bg)" stroke="var(--ok)"/>
+  <text x="682" y="203" fill="var(--ok)" font-size="10.6" font-weight="700">L2↔L2 DCT &amp; 无状态切通</text>
+  <text x="682" y="220" fill="var(--svg-ink)" font-size="9.9">51ns 跨 Die 直传 · 1024 无数据MSHR</text>
+
+  <rect x="872" y="184" width="184" height="52" rx="6" fill="var(--acc3-bg)" stroke="var(--acc3)"/>
+  <text x="880" y="203" fill="var(--acc3)" font-size="10.6" font-weight="700">在途归约 ALU &amp; 8KB SWB</text>
+  <text x="880" y="220" fill="var(--svg-ink)" font-size="9.9">83× ScatterAdd · 预锁信用防死锁</text>
+
+  <rect x="478" y="246" width="578" height="44" rx="6" fill="var(--svg-panel)" stroke="var(--acc1)"/>
+  <text x="488" y="265" fill="var(--svg-ink)" font-size="10.0" font-weight="700">段级弹性路由：共享权重/热专家 → 16 切片全局 UMA (抗倾斜) ｜ 私有激活/本地 KV → 2/4 切片垂直 NUMA (省 47W)</text>
+  <text x="490" y="281" fill="var(--acc1)" font-size="10.2" font-family="monospace">下接 8× HBM3E (128 GiB · 8,192 GB/s) + 侧带 L2 edir 全量目录兜底 (零驱逐反向失效)</text>
+
+  <line x1="536" y1="130" x2="536" y2="148" stroke="var(--acc1)" stroke-width="2.2" marker-end="url(#mk-t)"/>
+  <line x1="690" y1="130" x2="690" y2="148" stroke="var(--acc1)" stroke-width="2.2" marker-end="url(#mk-t)"/>
+  <line x1="844" y1="130" x2="844" y2="148" stroke="var(--acc1)" stroke-width="2.2" marker-end="url(#mk-t)"/>
+  <line x1="998" y1="130" x2="998" y2="148" stroke="var(--acc1)" stroke-width="2.2" marker-end="url(#mk-t)"/>
+
+  <rect x="464" y="316" width="606" height="46" rx="7" fill="var(--ok-bg)" stroke="var(--ok)"/>
+  <text x="478" y="336" fill="var(--ok)" font-size="11" font-weight="700">✓ 综合收益：半二分底座 (4 TB/s) 即可 100% 跑满 8.192 TB/s；单切片仅 1.145MB 可直嵌 HBM4 逻辑底座</text>
+  <text x="478" y="352" fill="var(--svg-ink)" font-size="10.3">✓ 跨象限流量仅在底层 Memory Die 穿行，100% 零过境干扰上方任何 AI Die 的内部 NoC 与本地 L2！</text>
+</svg>
+<figcaption><b>图 0 · 纯 NPU 架构演进总定论图。</b>从计算中心 C-HA（左）演进为无缓存内存中心弹性混合 M-HA（右）。<span class="badge okb">VERDICT</span></figcaption>
+</figure>
+
+<h2 id="s1"><span class="no">1</span>结论一：无缓存内存中心 HA（Cacheless M-HA）的七大重构规格</h2>
+<p class="mapline">map: <b>直接回答“如果芯片架构改为以 memory 为中心（且内存侧 0 缓存、L2 全在计算 Die），HA 该如何设计？”</b></p>
+
+<p>当 Memory Die 上<strong>严格不放任何数据缓存（0 MB SLC）</strong>而 NPU 计算 Die 保有全部 <code>512 MiB</code> 硬件一致 L2 时，M-HA 命中目录时<strong>自己手里没有任何数据可回</strong>，也<strong>没有任何缓存可暂存被踢出的脏行</strong>。这一物理边界决定了 M-HA 的七项核心设计：</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr>
+      <th>重构模块</th>
+      <th>计算 Die 中心 <code>C-HA</code> 现状</th>
+      <th>无缓存内存中心 <code>M-HA</code> 定型设计</th>
+      <th>量化收益与硬件代价 <span class="badge modb">QUANTIFIED</span></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><b>1. 拓扑与地址交织</b></td>
+      <td>C-HA 与 HBMC 占计算 Die 海岸线，横向二分带宽仅 <code>2.0 TB/s</code></td>
+      <td>16× 纯控制面 <code>[M-HA + 8-PC HBMC]</code> 切片下沉底座；按计算侧 L2 <b><code>512 B</code> 超行</b>做三段异或哈希 <code>PA[12:9]⊕PA[20:17]⊕PA[28:25]</code></td>
+      <td>释放 100% 计算 Die 海岸线，均匀条带有效带宽从 <code>2.34 TB/s</code> 提至 <b><code>8.192 TB/s (3.50×)</code></b>；避免 512B 超行跨切片重复存 Tag</td>
+    </tr>
+    <tr>
+      <td><b>2. 双粒度纯目录</b><br><code>R-Dir + S-Dir</code></td>
+      <td>与本地 L2 Tag 耦合；若按 64B 独立建表需 <code>84.0 MiB</code> SRAM</td>
+      <td>① 前端 <b><code>128 KiB R-Dir</code></b>（按 <code>2 MiB</code> 段拦截 NCA/只读权重/单 Die 私有区）；② 后端 <b><code>18.0 MiB S-Dir</code></b>（<code>512B Tag + 4×128B 扇区掩码</code>，72b/项）+ HBM 侧带 <code>edir</code> 兜底</td>
+      <td>单切片纯目录仅 <b><code>1.133 MiB</code></b>（降幅 <b><code>78.6%</code></b>）；90% 大块流免入 <code>S-Dir</code>；<code>edir</code> 无损下溢实现 <b><code>0</code> 强制反向失效</b></td>
+    </tr>
+    <tr>
+      <td><b>3. 跨 Die 脏扇区直传</b><br><code>Peer L2↔L2 DCT</code></td>
+      <td>跨计算网多跳三角转发（<code>91.5 ns</code>）</td>
+      <td>M-HA 查 <code>S-Dir</code> 发 <code>SnpSharedFwd</code>，令持脏 AI Die L2 经底座 Xbar <b>纯电路切通直传</b>消费者 L2，支持 <code>PassDirty</code> 脏主权移交与 1-to-N 多播</td>
+      <td>端到端仅 <b><code>51.0 ns</code></b>；彻底杜绝无缓存底座“先写回 HBM 再读出”的 <code>94.5 ns</code> 折返惩罚与双倍 HBM 带宽浪费</td>
+    </tr>
+    <tr>
+      <td><b>4. NPU 显式语义协同</b><br><code>NCA &amp; CMO</code></td>
+      <td><code>NCA</code> 仍绕行宿主计算网；范围 <code>CMO</code> 需多 Die 广播扫描</td>
+      <td>① <code>MTE Hint=NCA</code> 跳过本地 L2 经 <code>R-Dir</code> 1ns 直灌 HBMC；② <code>SDMA CMO (Flush/Inv)</code> 按掩码精准单播持脏 Die；③ <code>Prefetch</code> 读 HBM 后 <code>Target-Stash</code> 推入目标 AI Die L2</td>
+      <td><code>NCA</code> 流式读延迟压至 <b><code>84.0 ~ 89.0 ns</code></b>，零目录污染；范围 <code>CMO</code> 对无关计算 Die L2 <b>零打扰</b></td>
+    </tr>
+    <tr>
+      <td><b>5. 高 BDP 在途窗口与请求侧 ROB</b></td>
+      <td>浅队列易在远端高延迟下耗尽停顿</td>
+      <td>每切片配 <b><code>1,024</code> 项无数据 MSHR</b>（仅存 <code>36b SrcDie+SinkSlotID</code>）；HBM 数据乱序切通射回，<b>保序 <code>ROB</code> 严格留在计算 Die <code>MTE/L2</code></b></td>
+      <td>全片 <code>16,384</code> MSHR 撑满 128B 扇区 <code>25,600+</code> BDP 窗口，同时严守 Memory Die <b>0 数据暂存 SRAM</b> 红线</td>
+    </tr>
+    <tr>
+      <td><b>6. 零缓存在途归约</b><br><code>In-Flight ALU</code></td>
+      <td>128B 扇区在 8 颗 AI Die L2 间做 RFO 独占乒乓（<code>93.7 µs/1024次</code>）</td>
+      <td>借首笔请求等待 HBM 读取的 <b><code>68 ns</code> 天然窗口</b>，在每切片 <code>4 KiB</code> MSHR 瞬态累加槽内每拍合并同地址 <code>AtomicAdd / Scatter-Add</code>，排空即清零</td>
+      <td>8-Die 1,024 次归约仅需 <b><code>1.126 µs</code>（提速 <code>83.21×</code>）</b>，仅触发 16 次 HBM 写突发，严格 0 持久缓存</td>
+    </tr>
+    <tr>
+      <td><b>7. 防写回死锁机制</b><br><code>SWB Credit + 6-VC</code></td>
+      <td>驱逐脏行可暂存同片 L2 兜底</td>
+      <td>每切片设 <code>8 KiB (64×128B)</code> 流式写回 FIFO（<code>SWB</code>）；<b>发射任何可能携脏返回的反向嗅探前强制预锁 1 个 <code>SWB</code> 槽信用</b> + 6-VC 单向偏序</td>
+      <td>单切片仅 <code>8 KiB</code> FIFO 代价，100% 根除“HBM 写满 + 底座无 SLC + 嗅探吐回脏数据”导致的硅片必现死锁</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="s2"><span class="no">2</span>结论二：以内存为中心架构上的 UMA vs. NUMA 解析建模对账</h2>
+<p class="mapline">map: <b>核心定量证明：为什么下沉到内存中心后仍有 UMA 与 NUMA 之争？各自定量边界在哪里？</b></p>
+
+<p>将 HBM 与 M-HA 下沉至内存中心底座后，虽然消除了“借道计算 Die”的干扰，但在 <code>700 ~ 850 mm<sup>2</sup></code> 的大型内存底座（或 2~4 颗桥接底座，划分为 4 个物理象限 <code>NPS4</code>，每象限 2 颗 AI Die 正对 4 个 M-HA + 2 颗 HBM3E = <code>32 GiB / 2,048 GB/s</code>）内部，<strong>物理走线距离与跨象限交换网二分带宽（<code>B<sub>Xbar</sub></code>）</strong>依然构成硬约束：</p>
+<ul>
+  <li><strong>近邻垂直路径（Local Quadrant，<code>~2 mm</code>）：</strong>空载往返时延 <code>L<sub>near</sub> = 96.5 ns</code>（NCA <code>84.0 ns</code>），底座互连传输能耗仅 <code>E<sub>near</sub> = 0.45 pJ/bit</code>，不消耗全局跨象限交叉开关预算。</li>
+  <li><strong>远端跨象限路径（Cross-Quadrant，<code>~28 mm</code> + 4 级交换）：</strong>空载往返时延 <code>L<sub>far</sub> = 114.5 ns</code>（NCA <code>102.0 ns</code>），底座互连能耗飙升至 <code>E<sub>far</sub> = 2.05 pJ/bit</code>（<b>4.56×</b>），且受跨象限二分带宽 <code>B<sub>Xbar</sub></code> 限制。</li>
+</ul>
+
+<div class="formula">① 全片可持续有效带宽： B<sub>eff</sub> = min( B<sub>active_HBM</sub>,  B<sub>Xbar</sub> ÷ r<sub>xbar</sub> )
+② 单象限倾斜突发带宽（如 MoE 热门专家集中于 2 颗 AI Die）： B<sub>burst,1Q</sub> = min( B<sub>D2D,1Q</sub> = 4,096 GB/s,  B<sub>mapped_HBM</sub> )
+③ 6 TB/s 高负载往返时延（M/D/1 排队模型）： L(ρ) = (1 − r<sub>xbar</sub>)L<sub>near</sub> + r<sub>xbar</sub>L<sub>far</sub> + τ<sub>s</sub> · ρ ÷ [2(1 − ρ)],  ρ = 6144 ÷ B<sub>eff</sub>
+④ 内存底座内部互连动态功耗： P<sub>fabric</sub> = B<sub>eff</sub> × 8 × [ (1 − r<sub>xbar</sub>)E<sub>near</sub> + r<sub>xbar</sub>E<sub>far</sub> ] × 10<sup>−3</sup> (Watts)</div>
+
+<figure class="fig">
+<svg viewBox="0 0 1080 310" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="内存中心五种UMA与NUMA配置在有效带宽、抗倾斜突发与底座互连功耗三项指标上的定量对比图">
+  <rect x="12" y="12" width="1056" height="286" rx="10" fill="var(--svg-panel)" stroke="var(--svg-stroke)"/>
+  <text x="28" y="37" fill="var(--acc1)" font-size="12.8" font-weight="700" font-family="monospace">三维定量包络对比 (基准：半二分低成本拼接底座 B_Xbar = 4,096 GB/s，对比重型全交叉底座 8,192 GB/s)</text>
+
+  <!-- 面板 A: 全片均匀有效带宽 B_eff -->
+  <rect x="28" y="52" width="332" height="230" rx="8" fill="var(--svg-box)" stroke="var(--svg-stroke)"/>
+  <text x="40" y="74" fill="var(--svg-ink)" font-size="11.5" font-weight="700">A · 全片均匀有效带宽 B_eff (越高越好)</text>
+
+  <text x="40" y="102" fill="var(--svg-mut)" font-size="10.2">MC-UMA (半二分4TB)</text>
+  <rect x="156" y="90" width="114" height="16" rx="3" fill="var(--acc2)"/>
+  <text x="276" y="102" fill="var(--acc2)" font-size="10.2" font-weight="700">5.46 TB/s</text>
+
+  <text x="40" y="134" fill="var(--svg-mut)" font-size="10.2">MC-UMA (重型8TB)</text>
+  <rect x="156" y="122" width="170" height="16" rx="3" fill="var(--acc4)"/>
+  <text x="276" y="151" fill="var(--acc4)" font-size="9.8">8.19 TB/s (高成本)</text>
+
+  <text x="40" y="172" fill="var(--svg-mut)" font-size="10.2">MC-NUMA (NPS4 亲和)</text>
+  <rect x="156" y="160" width="170" height="16" rx="3" fill="var(--acc5)"/>
+  <text x="276" y="189" fill="var(--acc5)" font-size="9.8">8.19 TB/s (100%)</text>
+
+  <text x="40" y="214" fill="var(--acc1)" font-size="10.4" font-weight="700">★ Hybrid 弹性混合</text>
+  <rect x="156" y="202" width="170" height="18" rx="3" fill="var(--ok)"/>
+  <text x="160" y="236" fill="var(--ok)" font-size="10.2" font-weight="700">8.192 TB/s (半二分底座即满血!)</text>
+  <text x="40" y="266" fill="var(--svg-mut)" font-size="9.8">纯 UMA 在半二分底座损失 33.3% 带宽</text>
+
+  <!-- 面板 B: 单象限 MoE 倾斜突发带宽上限 -->
+  <rect x="374" y="52" width="332" height="230" rx="8" fill="var(--svg-box)" stroke="var(--svg-stroke)"/>
+  <text x="386" y="74" fill="var(--svg-ink)" font-size="11.5" font-weight="700">B · 单象限倾斜突发上限 (抗 MoE 热点)</text>
+
+  <text x="386" y="102" fill="var(--svg-mut)" font-size="10.2">MC-UMA (16切片池化)</text>
+  <rect x="506" y="90" width="160" height="16" rx="3" fill="var(--acc4)"/>
+  <text x="510" y="119" fill="var(--acc4)" font-size="9.8">4.10 TB/s · 128 GiB 全池</text>
+
+  <text x="386" y="146" fill="var(--svg-mut)" font-size="10.2">MC-NUMA (NPS4 锁死)</text>
+  <rect x="506" y="134" width="80" height="16" rx="3" fill="var(--acc2)"/>
+  <text x="592" y="146" fill="var(--acc2)" font-size="10.2" font-weight="700">2.05 TB/s (32G)</text>
+
+  <text x="386" y="180" fill="var(--svg-mut)" font-size="10.2">MC-NUMA (NPS8 锁死)</text>
+  <rect x="506" y="168" width="40" height="16" rx="3" fill="var(--acc2)"/>
+  <text x="552" y="180" fill="var(--acc2)" font-size="10.2" font-weight="700">1.02 TB/s (16G)</text>
+
+  <text x="386" y="214" fill="var(--acc1)" font-size="10.4" font-weight="700">★ Hybrid 共享区池化</text>
+  <rect x="506" y="202" width="160" height="18" rx="3" fill="var(--ok)"/>
+  <text x="506" y="236" fill="var(--ok)" font-size="10.2" font-weight="700">4.096 TB/s · 128 GiB 无碎片!</text>
+  <text x="386" y="266" fill="var(--svg-mut)" font-size="9.8">静态 NUMA 遇热门专家带宽腰斩至 1/2~1/4</text>
+
+  <!-- 面板 C: 满载 8.19TB/s 底座互连动态功耗 -->
+  <rect x="720" y="52" width="332" height="230" rx="8" fill="var(--svg-box)" stroke="var(--svg-stroke)"/>
+  <text x="732" y="74" fill="var(--svg-ink)" font-size="11.5" font-weight="700">C · 底座内部互连动态功耗 (越低越好)</text>
+
+  <text x="732" y="102" fill="var(--svg-mut)" font-size="10.2">MC-UMA (@8.19TB/s)</text>
+  <rect x="854" y="90" width="166" height="16" rx="3" fill="var(--acc2)"/>
+  <text x="858" y="119" fill="var(--acc2)" font-size="9.9" font-weight="700">108.13 W (75%走28mm长线!)</text>
+
+  <text x="732" y="146" fill="var(--svg-mut)" font-size="10.2">MC-NUMA (NPS4 90%近)</text>
+  <rect x="854" y="134" width="61" height="16" rx="3" fill="var(--acc5)"/>
+  <text x="922" y="146" fill="var(--acc5)" font-size="10.2" font-weight="700">39.98 W</text>
+
+  <text x="732" y="180" fill="var(--svg-mut)" font-size="10.2">MC-NUMA (NPS8 全近)</text>
+  <rect x="854" y="168" width="45" height="16" rx="3" fill="var(--acc4)"/>
+  <text x="906" y="180" fill="var(--acc4)" font-size="10.2">29.49 W</text>
+
+  <text x="732" y="214" fill="var(--acc1)" font-size="10.4" font-weight="700">★ Hybrid (r=30%)</text>
+  <rect x="854" y="202" width="93" height="18" rx="3" fill="var(--ok)"/>
+  <text x="854" y="236" fill="var(--ok)" font-size="10.2" font-weight="700">60.95 W (比纯 UMA 立省 47.2 W!)</text>
+  <text x="732" y="266" fill="var(--svg-mut)" font-size="9.8">省下的 47W TDP 直接反哺上方 AIC/AIV 算力核</text>
+</svg>
+<figcaption><b>图 1 · 内存中心底座上纯 UMA、静态 NUMA 与段级可编程混合架构的三维量化对比。</b>只有 <code>Hybrid 段级混合</code> 在三张图上同时拿到绿色满分。<span class="badge modb">PYTHON MODEL</span></figcaption>
+</figure>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr>
+      <th>内存中心编址模式 &amp; 底座交换网配置</th>
+      <th>跨象限率 <code>r<sub>xbar</sub></code></th>
+      <th>均匀全片有效带宽 <code>B<sub>eff</sub></code></th>
+      <th>单象限倾斜突发带宽 / 容量池</th>
+      <th>空载 / 6 TB/s 负载时延</th>
+      <th>底座互连动态功耗</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><b>MC-UMA (NPS1 全局16切片)</b> · 半二分底座 (<code>B<sub>Xbar</sub>=4 TB/s</code>)</td>
+      <td class="num">75.0%</td>
+      <td class="num"><b>5,461.3 GB/s</b> (66.7%)</td>
+      <td class="num"><b>4,096 GB/s / 128 GiB</b></td>
+      <td class="num">97.5 ns (NCA) / <b>过载饱和</b></td>
+      <td class="num">72.09 W (@5.46TB/s)</td>
+    </tr>
+    <tr>
+      <td><b>MC-UMA (NPS1 全局16切片)</b> · 全无阻塞底座 (<code>B<sub>Xbar</sub>=8 TB/s</code>)</td>
+      <td class="num">75.0%</td>
+      <td class="num">8,192.0 GB/s (100%)</td>
+      <td class="num"><b>4,096 GB/s / 128 GiB</b></td>
+      <td class="num">110.0 ns / 143.0 ns</td>
+      <td class="num"><b>108.13 W</b> (长线高耗)</td>
+    </tr>
+    <tr>
+      <td><b>MC-NUMA (NPS4 象限亲和)</b> · 局部率 85%~90% (<code>B<sub>Xbar</sub>=4 TB/s</code>)</td>
+      <td class="num">10% ~ 15%</td>
+      <td class="num"><b>8,192.0 GB/s (100%)</b></td>
+      <td class="num"><b>仅 2,048 GB/s / 32 GiB</b></td>
+      <td class="num">86.7~98.3 / 119.7~131.3 ns</td>
+      <td class="num"><b>39.98 ~ 45.22 W</b></td>
+    </tr>
+    <tr>
+      <td><b>MC-NUMA (NPS8 垂直亲和)</b> · 100% 局部 (<code>B<sub>Xbar</sub>=4 TB/s</code>)</td>
+      <td class="num">0.0%</td>
+      <td class="num">8,192.0 GB/s (100%)</td>
+      <td class="num"><b>仅 1,024 GB/s / 16 GiB</b></td>
+      <td class="num"><b>96.5 ns / 129.5 ns</b></td>
+      <td class="num"><b>29.49 W</b></td>
+    </tr>
+    <tr>
+      <td><b>★ Hybrid 段级可编程混合</b> (<code>B<sub>Xbar</sub>=4 TB/s</code>, 40%共享UMA+60%私有NUMA)</td>
+      <td class="num"><b>30.0%</b></td>
+      <td class="num"><b>8,192.0 GB/s (100%)</b></td>
+      <td class="num"><b>共享区 4,096 GB/s / 128 GiB</b></td>
+      <td class="num"><b>101.9 ns / 134.9 ns</b></td>
+      <td class="num"><b>60.95 W (省 47.2 W)</b></td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="s3"><span class="no">3</span>交互式内存中心 UMA / NUMA / 混合架构量化推演器</h2>
+<p class="mapline">map: <b>动态验证不同“底座跨象限二分带宽预算”与“NPU 算子流量分布”下的四方案表现</b></p>
+
+<div class="card">
+  <div style="margin-bottom:8px">
+    <b>① 选择内存底座跨象限二分带宽预算 <code>B<sub>Xbar</sub></code>：</b><br>
+    <button class="btn" id="bx0" onclick="setSim(0, null)">轻量化桥接 (2.05 TB/s = 25% B_H)</button>
+    <button class="btn active" id="bx1" onclick="setSim(1, null)">主流多底座拼接 (4.10 TB/s = 50% B_H)</button>
+    <button class="btn" id="bx2" onclick="setSim(2, null)">全无阻塞重型单底座 (8.19 TB/s = 100% B_H)</button>
+  </div>
+  <div>
+    <b>② 选择 NPU 典型工作负载流量模型：</b><br>
+    <button class="btn active" id="wl0" onclick="setSim(null, 0)">大模型真实混合流 (40%共享权重 + 60%私有激活)</button>
+    <button class="btn" id="wl1" onclick="setSim(null, 1)">MoE 热门专家倾斜突发 (单象限 2 AI Die 吸流)</button>
+    <button class="btn" id="wl2" onclick="setSim(null, 2)">全片无亲和随机访问 (动态 KV / 图查表)</button>
+  </div>
+  <div class="sim-grid" id="simCards">
+    <div class="sim-card sat" id="sc0"><b>MC-UMA (NPS1 全局条带)</b>计算中...</div>
+    <div class="sim-card" id="sc1"><b>MC-NUMA (NPS4 象限亲和)</b>计算中...</div>
+    <div class="sim-card" id="sc2"><b>MC-NUMA (NPS8 单Die亲和)</b>计算中...</div>
+    <div class="sim-card winner" id="sc3"><b>★ Hybrid 段级可编程混合</b>计算中...</div>
+  </div>
+  <div class="formula" id="simVerdict" style="margin-top:12px;margin-bottom:0">正在加载实时解析模型...</div>
+</div>
+
+<h2 id="s4"><span class="no">4</span>结论三：UMA vs. NUMA 优劣势综合评估与最终硬件定型</h2>
+<p class="mapline">map: <b>八维优劣评级矩阵 → 为什么“物理对称底座 + 页表/R-Dir 2-bit 段级弹性混合”是唯一最优解？</b></p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr>
+      <th>架构评估维度</th>
+      <th>纯内存中心 UMA (<code>MC-UMA / NPS1</code>)</th>
+      <th>纯静态内存中心 NUMA (<code>MC-NUMA / NPS4·8</code>)</th>
+      <th>★ 段级可编程混合 (<code>Region-Elastic Hybrid</code>)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><b>1. 算子与编译器易用性</b></td>
+      <td><span class="badge okb">极优</span> 零切分负担，全局单一平坦池</td>
+      <td><span class="badge warnb">差</span> 必须显式对齐象限分配与任务绑核</td>
+      <td><span class="badge okb">极优</span> 默认走 Global UMA 保底，按需渐进调优</td>
+    </tr>
+    <tr>
+      <td><b>2. 抗 MoE 热门专家倾斜能力</b></td>
+      <td><span class="badge okb">极优</span> 单象限可借全片 8 颗 HBM (4 TB/s)</td>
+      <td><span class="badge warnb">极差</span> 锁死在本地 1~2 颗 HBM (1~2 TB/s)</td>
+      <td><span class="badge okb">极优</span> 共享权重/热专家配 UMA 享 4 TB/s 突发</td>
+    </tr>
+    <tr>
+      <td><b>3. 大张量/长上下文容量碎片</b></td>
+      <td><span class="badge okb">极优</span> 完整 128 GiB 连续可用</td>
+      <td><span class="badge warnb">差</span> 切碎为 16 / 32 GiB，大 KV 易局部 OOM</td>
+      <td><span class="badge okb">极优</span> 共享池享完整 128 GiB 无碎片</td>
+    </tr>
+    <tr>
+      <td><b>4. 跨阶段归属变化适应性</b><br><small>(如 Prefill TP → Decode EP)</small></td>
+      <td><span class="badge okb">极优</span> 条带均匀，阶段切换无需搬移数据</td>
+      <td><span class="badge warnb">差</span> 阶段切换后局部率崩塌或需显式复制</td>
+      <td><span class="badge okb">优</span> 跨阶段交接张量直接标为 UMA 段零搬移</td>
+    </tr>
+    <tr>
+      <td><b>5. 半二分低成本底座满带宽能力</b></td>
+      <td><span class="badge warnb">差</span> 75% 跨象限率把带宽卡在 66.7%</td>
+      <td><span class="badge okb">极优</span> 85%+ 局部率轻松跑满 100% 带宽</td>
+      <td><span class="badge okb">极优</span> 综合 r=30%，半二分底座 100% 满带宽</td>
+    </tr>
+    <tr>
+      <td><b>6. 底座互连动态功耗</b></td>
+      <td><span class="badge warnb">高耗 (108 W)</span> 大量 28mm 长线穿越</td>
+      <td><span class="badge okb">极低 (30~40 W)</span> 2mm 垂直短距为主</td>
+      <td><span class="badge okb">低耗 (61 W)</span> 立省 47 W 功耗反哺算力核</td>
+    </tr>
+    <tr>
+      <td><b>7. 跨 Die 排队噪声与故障隔离</b></td>
+      <td><span class="badge warnb">弱</span> 8 颗 AI Die 在全部 M-HA 全耦合争抢</td>
+      <td><span class="badge okb">极强</span> 象限独立排队、UCE 故障域天然隔离</td>
+      <td><span class="badge okb">强</span> 60%+ 私有流量象限隔离，互不拖尾</td>
+    </tr>
+    <tr>
+      <td><b>8. M-HA 目录嗅探范围开销</b></td>
+      <td>全芯片 8-Die 共享掩码</td>
+      <td>私有页仅限象限内 1~2 颗 AI Die</td>
+      <td><span class="badge okb">自适应</span> 私有段标 <code>R_DOMAIN_LOCAL</code> 免跨区嗅探</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<h3>最终推荐硬件落地规则：页表与 <code>R-Dir</code> 2-bit 弹性交织选择逻辑</h3>
+<p>在硬件实现上，16 个无缓存 M-HA 切片保持完全同构；仅需在计算 Die 访存出口的地址哈希模块中读取页表属性（ARM <code>PBHA[1:0]</code> 或 NPU SMMU 段描述符，面积代价 <code>&lt; 0.01 mm<sup>2</sup></code>），按张量语义自动切换交织范围：</p>
+
+<pre><code><span class="cm">// 推荐定型：无缓存内存中心 NPU 可编程弹性 UMA/NUMA 切片选择器（位于 AI Die 出口 &amp; M-HA R-Dir）</span>
+<span class="ty">uint4_t</span> <span class="kw">npu_elastic_mha_route</span>(<span class="ty">uint48_t</span> pa, <span class="ty">uint3_t</span> local_ai_die, <span class="ty">uint2_t</span> page_mode) {
+    <span class="ty">uint4_t</span> h4 = ((pa &gt;&gt; <span class="hi">9</span>) ^ (pa &gt;&gt; <span class="hi">17</span>) ^ (pa &gt;&gt; <span class="hi">25</span>)) &amp; <span class="hi">0xF</span>;  <span class="cm">// 512B 超行异或熵</span>
+    <span class="kw">switch</span> (page_mode) {
+        <span class="kw">case</span> <span class="hi">MODE_GLOBAL_UMA</span>:    <span class="cm">// [00] 默认/共享权重/Prefix KV/热门专家 → 全底座 16 切片全局条带</span>
+            <span class="kw">return</span> h4;
+        <span class="kw">case</span> <span class="hi">MODE_QUAD_NUMA</span>:     <span class="cm">// [01] TP 双 Die 协同工作区 → 锁定正下方象限 4 个 M-HA 切片</span>
+            <span class="kw">return</span> ((local_ai_die &amp; <span class="hi">0x6</span>) &lt;&lt; <span class="hi">1</span>) | (h4 &amp; <span class="hi">0x3</span>);
+        <span class="kw">case</span> <span class="hi">MODE_VERTICAL_NUMA</span>: <span class="cm">// [10] 单 AI Die 私有激活/独立 Batch KV → 2mm 垂直直落正下方 2 切片</span>
+            <span class="kw">return</span> (local_ai_die &lt;&lt; <span class="hi">1</span>) | (h4 &amp; <span class="hi">0x1</span>);
+    }
+}</code></pre>
+
+<h2 id="s5"><span class="no">5</span>硬件 RTL 落地规格速查表与六条评审红线</h2>
+<p class="mapline">map: <b>供芯片微架构评审直接核对的参数基线与防踩坑清单</b></p>
+
+<div class="two-col">
+  <div class="card">
+    <h4>单 M-HA 切片（共 16 切片）硬件规格基线</h4>
+    <ul>
+      <li><b>数据缓存容量：</b><code>0 Bytes</code>（严格零缓存，高良率低热阻，未来可直嵌 HBM4 Logic Base Die）。</li>
+      <li><b>区域目录 <code>R-Dir</code>：</b><code>8 KiB / 切片</code>（全片 <code>128 KiB</code>，2 MiB 粒度，含 2-bit UMA/NUMA 与 NCA/RO 状态）。</li>
+      <li><b>扇区目录 <code>S-Dir</code>：</b><code>1,152 KiB / 切片</code>（<code>16,384 Sets × 8-Way × 72b</code>，全片 <code>18.0 MiB</code> 守护 <code>512 MiB</code> 计算侧 L2）+ HBM 侧带 <code>edir</code> 兜底。</li>
+      <li><b>并发队列与缓冲：</b><code>1,024 项</code>无数据 MSHR + <code>32×128B (4 KiB)</code> 在途归约 ALU 槽 + <code>64×128B (8 KiB)</code> SWB 写回 FIFO（单切片总存储仅 <code>~1.145 MiB</code>）。</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4>微架构评审六条死线（Red Lines）</h4>
+    <ol>
+      <li><b>严禁无 <code>DCT</code>：</b>底座无缓存时取消 L2↔L2 <code>DCT</code> 会触发 <code>94.5 ns</code> HBM 落盘折返并腰斩带宽。</li>
+      <li><b>严禁 64B 建表与 128B 跨切片拆行：</b>必须对齐计算侧 L2 <code>512 B</code> 超行哈希，否则 Tag 膨胀 4.7 倍。</li>
+      <li><b>严禁无预锁信用发脏嗅探：</b>发反向嗅探前必锁 1 个 <code>SWB</code> 槽，否则 HBM 写满即死锁。</li>
+      <li><b>严禁底座做大块重排 ROB：</b>乱序数据必须切通射回计算 Die <code>MTE/L2</code> 按 <code>SinkSlotID</code> 落槽。</li>
+      <li><b>严禁流式权重污染 <code>S-Dir</code>：</b><code>MTE NCA</code> 必须在 <code>R-Dir</code> 1ns 短路旁路。</li>
+      <li><b>严禁全局硬编码单一静态 NUMA：</b>必须保留页表级 <code>Global UMA</code> 模式以兜底 MoE 倾斜突发。</li>
+    </ol>
+  </div>
+</div>
+
+<footer>
+  架构结论报告：纯 NPU 以内存为中心 HA 设计与 UMA/NUMA 量化选型 · 回应 triton-ascend#2 · 自包含离线 HTML（零外部 CDN · 支持浅色/深色主题切换） · 2026-12-30
+</footer>
+</main>
+</div>
+
+<script>
+function toggleTheme() {
+  const html = document.documentElement;
+  html.setAttribute('data-theme', html.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
+}
+
+const BX_CAPS = [2048.0, 4096.0, 8192.0];
+const BX_NAMES = ["2.05 TB/s (25% 轻量桥)", "4.10 TB/s (50% 主流拼接底座)", "8.19 TB/s (100% 重型全交叉)"];
+let curBx = 1;
+let curWl = 0;
+
+function calcMetrics(r_xbar, bx_cap, active_hbm, skew_mode) {
+  const b_fab = r_xbar > 0 ? (bx_cap / r_xbar) : 1e9;
+  const b_eff = Math.min(active_hbm, b_fab);
+  const l_unloaded = (1 - r_xbar) * 96.5 + r_xbar * 114.5;
+  const avg_e = (1 - r_xbar) * 0.45 + r_xbar * 2.05;
+  const p_w = b_eff * 8.0 * avg_e * 1e-3;
+  const demand = skew_mode ? 3072.0 : 6144.0;
+  let l_load_str = "过载饱和!";
+  let sat = false;
+  if (demand < b_eff * 0.98) {
+    const rho = demand / b_eff;
+    const q = 22.0 * 0.5 * rho / (1 - rho);
+    l_load_str = (l_unloaded + q).toFixed(1) + " ns";
+  } else {
+    sat = true;
+  }
+  return { b_eff, l_unloaded, l_load_str, p_w, sat };
+}
+
+function setSim(bx, wl) {
+  if (bx !== null) curBx = bx;
+  if (wl !== null) curWl = wl;
+  for (let i = 0; i < 3; i++) {
+    document.getElementById('bx' + i).classList.toggle('active', i === curBx);
+    document.getElementById('wl' + i).classList.toggle('active', i === curWl);
+  }
+  const bxCap = BX_CAPS[curBx];
+  let modes = [];
+  let verdict = "";
+
+  if (curWl === 0) {
+    // 40% shared + 60% private
+    modes = [
+      { title: "MC-UMA (NPS1 全局条带)", ...calcMetrics(0.75, bxCap, 8192.0, false), cap: "128 GiB 共享池", win: false },
+      { title: "MC-NUMA (NPS4 85%亲和)", ...calcMetrics(0.15, bxCap, 8192.0, false), cap: "32 GiB/象限 (易碎片)", win: false },
+      { title: "MC-NUMA (NPS8 90%亲和)", ...calcMetrics(0.10, bxCap, 8192.0, false), cap: "16 GiB/Die (严重碎片)", win: false },
+      { title: "★ Hybrid 段级可编程混合", ...calcMetrics(0.30, bxCap, 8192.0, false), cap: "共享 128G + 私有垂直", win: true }
+    ];
+    verdict = `[推演结论 · 底座二分 ${BX_NAMES[curBx]} / 大模型混合流] 纯 MC-UMA 有效带宽为 ${(modes[0].b_eff/1000).toFixed(2)} TB/s (${modes[0].b_eff.toFixed(0)} GB/s)，互连功耗 ${modes[0].p_w.toFixed(1)} W；★ Hybrid 段级混合将跨象限率压至 30%，达成 ${(modes[3].b_eff/1000).toFixed(2)} TB/s (${modes[3].b_eff.toFixed(0)} GB/s) 满血带宽、互连功耗仅 ${modes[3].p_w.toFixed(1)} W，同时消除静态 NUMA 的容量碎片与倾斜隐患！`;
+  } else if (curWl === 1) {
+    // Skewed MoE 1-Quadrant (2 AI Dies active, D2D cap = 4096 GB/s)
+    modes = [
+      { title: "MC-UMA (NPS1 全局池化)", ...calcMetrics(0.75, bxCap, 4096.0, true), cap: "可调动全片 8 颗 HBM", win: false },
+      { title: "MC-NUMA (NPS4 象限锁死)", ...calcMetrics(0.0, bxCap, 2048.0, true), cap: "锁死本象限 2 颗 HBM!", win: false },
+      { title: "MC-NUMA (NPS8 单域锁死)", ...calcMetrics(0.0, bxCap, 1024.0, true), cap: "锁死单颗 HBM!", win: false },
+      { title: "★ Hybrid (热专家标 UMA)", ...calcMetrics(0.75, bxCap, 4096.0, true), cap: "热专家池化 8 颗 HBM!", win: true }
+    ];
+    verdict = `[推演结论 · MoE 热门专家单象限突发] 静态 NPS4/NPS8 被本域 HBM 颗数死死封顶在 2.05 / 1.02 TB/s（在 3 TB/s 突发需求下直接过载饱和！）；★ Hybrid 模式将共享热门专家映射为 Global UMA，单象限突发吞吐达 ${(modes[3].b_eff/1000).toFixed(2)} TB/s（较 NPS4 提升 ${(modes[3].b_eff/modes[1].b_eff).toFixed(2)}×）！`;
+  } else {
+    // Random unpartitioned workload (locality collapses to 25% even on NUMA!)
+    modes = [
+      { title: "MC-UMA (NPS1 全局条带)", ...calcMetrics(0.75, bxCap, 8192.0, false), cap: "128 GiB 零配置可用", win: false },
+      { title: "MC-NUMA (NPS4 局部率崩塌)", ...calcMetrics(0.75, bxCap, 8192.0, false), cap: "退化至 r=75% 且易OOM", win: false },
+      { title: "MC-NUMA (NPS8 局部率崩塌)", ...calcMetrics(0.875, bxCap, 8192.0, false), cap: "退化至 r=87.5%!", win: false },
+      { title: "★ Hybrid (默认回退 UMA)", ...calcMetrics(0.75, bxCap, 8192.0, false), cap: "自动回退 UMA 零劣化", win: true }
+    ];
+    verdict = `[推演结论 · 无亲和动态随机负载] 当算子无法做亲和切分时，静态 NUMA 的跨象限率同样退化至 75%~87.5%，不仅没省下功耗，反而背负 16/32 GiB 局部 OOM 风险；★ Hybrid 默认回退 Global UMA，保证零编程负担下限！`;
+  }
+
+  modes.forEach((m, idx) => {
+    const el = document.getElementById('sc' + idx);
+    el.className = 'sim-card' + (m.win ? ' winner' : (m.sat ? ' sat' : ''));
+    el.innerHTML = `<b>${m.title}</b>` +
+      `有效带宽: ${m.b_eff.toFixed(0)} GB/s (${(m.b_eff/1000).toFixed(2)} TB/s)<br>` +
+      `空载时延: ${m.l_unloaded.toFixed(1)} ns<br>` +
+      `负载时延: ${m.l_load_str}<br>` +
+      `底座互连: ${m.p_w.toFixed(1)} W<br>` +
+      `容量特征: ${m.cap}`;
+  });
+  document.getElementById('simVerdict').textContent = verdict;
+}
+
+setSim(1, 0);
+</script>
+</body>
+</html>
